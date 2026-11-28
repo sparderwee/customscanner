@@ -148,7 +148,10 @@ async fn run_cli_scan(
     format: OutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let manager = ScanManager::new();
-    let job = manager.start_scan(req).await.map_err(std::io::Error::other)?;
+    let job = manager
+        .start_scan(req)
+        .await
+        .map_err(std::io::Error::other)?;
     let cancel_job = job.clone();
 
     tokio::spawn(async move {

@@ -220,13 +220,8 @@ async fn web_ui_and_api_end_to_end() {
     // Poll progress until completed
     let mut final_status = ScanStatus::Running;
     for _ in 0..40 {
-        let (st, detail_body) = http_request(
-            addr,
-            Method::GET,
-            &format!("/api/scans/{scan_id}"),
-            None,
-        )
-        .await;
+        let (st, detail_body) =
+            http_request(addr, Method::GET, &format!("/api/scans/{scan_id}"), None).await;
         assert_eq!(st, StatusCode::OK);
         let detail: serde_json::Value = serde_json::from_str(&detail_body).unwrap();
         if detail["progress"]["status"] == "completed" {

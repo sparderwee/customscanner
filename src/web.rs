@@ -13,9 +13,7 @@ use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::ip_range::{
-    DEFAULT_IP_RANGES, DEFAULT_PORTS, IpRangeSet, format_endpoint, parse_ports,
-};
+use crate::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS, IpRangeSet, format_endpoint, parse_ports};
 use crate::probe::{DEFAULT_USER_AGENT, Prober, TARGET_HOST, TARGET_URL};
 use crate::scanner::{
     DEFAULT_CONCURRENCY, DEFAULT_MAX_TARGETS, DEFAULT_TIMEOUT_MS, HARD_MAX_TARGETS,
@@ -226,11 +224,7 @@ struct SingleProbeResponse {
 }
 
 async fn single_probe(Json(req): Json<SingleProbeRequest>) -> Response {
-    let cleaned = req
-        .ip
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let cleaned = req.ip.trim().trim_start_matches('[').trim_end_matches(']');
     let ip: IpAddr = match cleaned.parse() {
         Ok(addr) => addr,
         Err(_) => {

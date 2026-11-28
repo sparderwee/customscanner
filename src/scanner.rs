@@ -184,14 +184,12 @@ impl ScanJob {
         } else {
             0.0
         };
-        let eta_secs = if status == ScanStatus::Running
-            && rate_per_sec > 0.1
-            && completed < self.total
-        {
-            Some(((self.total - completed) as f64 / rate_per_sec).ceil() as u64)
-        } else {
-            None
-        };
+        let eta_secs =
+            if status == ScanStatus::Running && rate_per_sec > 0.1 && completed < self.total {
+                Some(((self.total - completed) as f64 / rate_per_sec).ceil() as u64)
+            } else {
+                None
+            };
 
         ScanProgress {
             id: self.id.clone(),

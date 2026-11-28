@@ -57,7 +57,9 @@ impl IpRangeSet {
         }
 
         if v4.is_empty() && v6.is_empty() {
-            return Err(ParseError("no valid IP addresses or ranges provided".into()));
+            return Err(ParseError(
+                "no valid IP addresses or ranges provided".into(),
+            ));
         }
 
         Ok(Self {
@@ -67,9 +69,9 @@ impl IpRangeSet {
     }
 
     pub fn ipv4_count(&self) -> u128 {
-        self.v4
-            .iter()
-            .fold(0u128, |acc, &(s, e)| acc.saturating_add(u128::from(e - s) + 1))
+        self.v4.iter().fold(0u128, |acc, &(s, e)| {
+            acc.saturating_add(u128::from(e - s) + 1)
+        })
     }
 
     pub fn ipv6_count(&self) -> u128 {
@@ -296,7 +298,9 @@ fn parse_port_num(raw: &str) -> Result<u16, ParseError> {
         .parse()
         .map_err(|_| ParseError(format!("invalid port '{raw}'")))?;
     if port == 0 {
-        return Err(ParseError("port 0 is not allowed (must be 1..=65535)".into()));
+        return Err(ParseError(
+            "port 0 is not allowed (must be 1..=65535)".into(),
+        ));
     }
     Ok(port)
 }
@@ -365,9 +369,7 @@ fn parse_ip_token(token: &str) -> Result<ParsedEndpoint, ParseError> {
                 }
                 Ok(ParsedEndpoint::V6(s1, e2))
             }
-            _ => Err(ParseError(format!(
-                "mismatched IPv4/IPv6 range '{token}'"
-            ))),
+            _ => Err(ParseError(format!("mismatched IPv4/IPv6 range '{token}'"))),
         }
     } else {
         parse_single_or_cidr(token)
