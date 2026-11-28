@@ -603,7 +603,7 @@
       el.ipRanges.value = state.defaults.default_ip_ranges;
       el.portsInput.value = state.defaults.default_ports;
     } else if (kind === "cfv4") {
-      el.ipRanges.value = "1.1.1.1, 1.0.0.1, 104.16.132.229";
+      el.ipRanges.value = "104.18.6.137, 104.18.7.137, 104.16.132.229";
       el.portsInput.value = "443, 8443, 2053";
     } else if (kind === "cfv6") {
       el.ipRanges.value = "2606:4700:4700::1111, 2606:4700:4700::1001";
