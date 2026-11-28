@@ -105,6 +105,25 @@ impl IpRangeSet {
     pub fn sample_ips(&self, limit: usize) -> Vec<IpAddr> {
         self.iter_ips().take(limit).collect()
     }
+
+    pub fn ip_at(&self, index: u128) -> Option<IpAddr> {
+        let mut rem = index;
+        for &(start, end) in &self.v4 {
+            let span = u128::from(end - start) + 1;
+            if rem < span {
+                return Some(IpAddr::V4(Ipv4Addr::from(start + rem as u32)));
+            }
+            rem -= span;
+        }
+        for &(start, end) in &self.v6 {
+            let diff = end - start;
+            if rem <= diff {
+                return Some(IpAddr::V6(Ipv6Addr::from(start + rem)));
+            }
+            rem -= diff + 1;
+        }
+        None
+    }
 }
 
 pub struct IpRangeIter<'a> {
@@ -183,6 +202,59 @@ impl TargetCursor {
             emitted: 0,
             limit,
         }
+    }
+
+    pub fn seek(&mut self, index: u64) {
+        let total_ips = self.ranges.total_ips();
+        if total_ips == 0 {
+            self.port_idx = self.ports.len();
+            return;
+        }
+        let idx = u128::from(index);
+        let Ok(port_idx) = usize::try_from(idx / total_ips) else {
+            self.port_idx = self.ports.len();
+            return;
+        };
+        if port_idx >= self.ports.len() {
+            self.port_idx = self.ports.len();
+            return;
+        }
+        let mut rem = idx % total_ips;
+        self.port_idx = port_idx;
+
+        for (i, &(start, end)) in self.ranges.v4.iter().enumerate() {
+            let span = u128::from(end - start) + 1;
+            if rem < span {
+                self.in_v6 = false;
+                self.range_idx = i;
+                self.offset = rem;
+                return;
+            }
+            rem -= span;
+        }
+        for (i, &(start, end)) in self.ranges.v6.iter().enumerate() {
+            let diff = end - start;
+            if rem <= diff {
+                self.in_v6 = true;
+                self.range_idx = i;
+                self.offset = rem;
+                return;
+            }
+            rem -= diff + 1;
+        }
+        self.port_idx = self.ports.len();
+    }
+
+    pub fn target_at(&self, index: u64) -> Option<(IpAddr, u16)> {
+        let total_ips = self.ranges.total_ips();
+        if total_ips == 0 {
+            return None;
+        }
+        let idx = u128::from(index);
+        let port_idx = usize::try_from(idx / total_ips).ok()?;
+        let port = *self.ports.get(port_idx)?;
+        let ip = self.ranges.ip_at(idx % total_ips)?;
+        Some((ip, port))
     }
 
     pub fn next_target(&mut self) -> Option<(IpAddr, u16)> {
@@ -531,6 +603,27 @@ mod tests {
         assert!(pairs[0..3].iter().all(|(_, p)| *p == 443));
         // Next 3 targets are all IPs on port 8443
         assert!(pairs[3..6].iter().all(|(_, p)| *p == 8443));
+    }
+
+    #[test]
+    fn cursor_seek_and_target_at_match_sequential() {
+        let set = IpRangeSet::parse("10.0.0.1-10.0.0.3, 2606:4700::1-2606:4700::2").unwrap();
+        let ports = parse_ports("80, 443, 8443").unwrap();
+        let mut seq_cursor = TargetCursor::new(set.clone(), ports.clone(), None);
+        let mut all = Vec::new();
+        while let Some(pair) = seq_cursor.next_target() {
+            all.push(pair);
+        }
+        assert_eq!(all.len(), 15);
+
+        let base = TargetCursor::new(set.clone(), ports.clone(), None);
+        for (i, &expected) in all.iter().enumerate() {
+            assert_eq!(base.target_at(i as u64), Some(expected));
+            let mut seeked = TargetCursor::new(set.clone(), ports.clone(), None);
+            seeked.seek(i as u64);
+            assert_eq!(seeked.next_target(), Some(expected));
+        }
+        assert_eq!(base.target_at(15), None);
     }
 
     #[test]

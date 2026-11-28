@@ -20,6 +20,7 @@ use crate::scanner::{
     ScanEvent, ScanJob, ScanManager, ScanRequest, ScanResult, ScanStatus, format_results_csv,
     format_results_txt,
 };
+use crate::storage::AppConfig;
 use crate::trace::TraceFields;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -38,6 +39,11 @@ pub fn build_router(manager: ScanManager) -> Router {
         .route("/assets/style.css", get(serve_css))
         .route("/assets/app.js", get(serve_js))
         .route("/api/defaults", get(get_defaults))
+        .route(
+            "/api/config",
+            get(get_config).put(save_config).post(save_config),
+        )
+        .route("/api/config/reset", post(reset_config))
         .route("/api/preview", post(preview_targets))
         .route("/api/probe", post(single_probe))
         .route("/api/scans", get(list_scans).post(create_scan))
@@ -45,6 +51,7 @@ pub fn build_router(manager: ScanManager) -> Router {
         .route("/api/scans/{id}/results", get(get_scan_results))
         .route("/api/scans/{id}/events", get(scan_events))
         .route("/api/scans/{id}/cancel", post(cancel_scan))
+        .route("/api/scans/{id}/resume", post(resume_scan))
         .with_state(state)
 }
 
@@ -99,6 +106,51 @@ async fn get_defaults() -> Json<DefaultsResponse> {
         min_timeout_ms: MIN_TIMEOUT_MS,
         max_timeout_ms: MAX_TIMEOUT_MS,
     })
+}
+
+#[derive(Serialize)]
+struct ConfigResponse {
+    config: AppConfig,
+    config_path: Option<String>,
+    data_dir: Option<String>,
+    persistent: bool,
+}
+
+async fn get_config(State(state): State<AppState>) -> Json<ConfigResponse> {
+    let config = state.manager.config().await;
+    let paths = state.manager.storage_paths();
+    let (config_path, data_dir) = match paths {
+        Some((cfg, dir)) => (Some(cfg), Some(dir)),
+        None => (None, None),
+    };
+    Json(ConfigResponse {
+        config,
+        persistent: config_path.is_some(),
+        config_path,
+        data_dir,
+    })
+}
+
+async fn save_config(State(state): State<AppState>, Json(cfg): Json<AppConfig>) -> Response {
+    match state.manager.update_config(cfg).await {
+        Ok(saved) => Json(serde_json::json!({ "ok": true, "config": saved })).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn reset_config(State(state): State<AppState>) -> Response {
+    match state.manager.reset_config().await {
+        Ok(saved) => Json(serde_json::json!({ "ok": true, "config": saved })).into_response(),
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -341,6 +393,23 @@ async fn cancel_scan(State(state): State<AppState>, Path(id): Path<String>) -> R
             Json(serde_json::json!({ "error": format!("scan '{id}' not found") })),
         )
             .into_response(),
+    }
+}
+
+async fn resume_scan(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.resume_scan(&id).await {
+        Ok(job) => {
+            let detail = job.detail().await;
+            Json(detail).into_response()
+        }
+        Err(msg) => {
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::CONFLICT
+            };
+            (status, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
     }
 }
 

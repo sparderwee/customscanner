@@ -48,13 +48,21 @@
     formError: document.getElementById("formError"),
     startBtn: document.getElementById("startBtn"),
     stopBtn: document.getElementById("stopBtn"),
+    configPathText: document.getElementById("configPathText"),
+    saveConfigBtn: document.getElementById("saveConfigBtn"),
+    resetConfigBtn: document.getElementById("resetConfigBtn"),
     singleIp: document.getElementById("singleIp"),
     singlePort: document.getElementById("singlePort"),
     singleProbeBtn: document.getElementById("singleProbeBtn"),
     singleProbeOut: document.getElementById("singleProbeOut"),
     activeScanId: document.getElementById("activeScanId"),
     streamModeBadge: document.getElementById("streamModeBadge"),
+    resumeBtn: document.getElementById("resumeBtn"),
     refreshBtn: document.getElementById("refreshBtn"),
+    deleteScanBtn: document.getElementById("deleteScanBtn"),
+    recoveryBanner: document.getElementById("recoveryBanner"),
+    recoveryBannerText: document.getElementById("recoveryBannerText"),
+    recoveryResumeBtn: document.getElementById("recoveryResumeBtn"),
     progressRatio: document.getElementById("progressRatio"),
     progressPercent: document.getElementById("progressPercent"),
     progressTrack: document.getElementById("progressTrack"),
@@ -224,6 +232,7 @@
       running: ["status-running", "Running"],
       completed: ["status-completed", "Completed"],
       cancelled: ["status-cancelled", "Cancelled"],
+      interrupted: ["status-interrupted", "Interrupted"],
     };
     const [cls, label] = map[status] || map.idle;
     el.globalStatusBadge.className = `status-badge ${cls}`;
@@ -237,10 +246,31 @@
       el.activeScanId.hidden = true;
       el.refreshBtn.disabled = true;
       el.stopBtn.disabled = true;
+      el.resumeBtn.hidden = true;
+      el.deleteScanBtn.hidden = true;
+      el.recoveryBanner.hidden = true;
+      el.progressRatio.textContent = "0 / 0";
+      el.progressPercent.textContent = "0.0%";
+      el.progressFill.style.width = "0%";
+      el.kpiHits.textContent = "0";
+      el.kpiFailed.textContent = "0";
+      el.kpiRate.innerHTML = '0.0 <span class="kpi-unit">req/s</span>';
+      el.kpiTime.innerHTML = '0.0s <span class="kpi-unit">/ —</span>';
+      el.errInFlight.textContent = "0";
+      el.errTimeout.textContent = "0";
+      el.errConnect.textContent = "0";
+      el.errTls.textContent = "0";
+      el.errHttp.textContent = "0";
+      el.errTrace.textContent = "0";
+      el.exportJsonBtn.disabled = true;
+      el.exportCsvBtn.disabled = true;
+      el.exportTxtBtn.disabled = true;
+      el.copyEndpointsBtn.disabled = true;
       return;
     }
 
     const isRunning = progress.status === "running";
+    const isResumable = Boolean(progress.resumable);
     setStatusBadge(progress.status);
     if (progress.target_url) {
       el.targetUrlDisplay.textContent = progress.target_url;
@@ -249,6 +279,20 @@
     el.activeScanId.hidden = false;
     el.refreshBtn.disabled = false;
     el.stopBtn.disabled = !isRunning;
+    el.resumeBtn.hidden = !isResumable;
+    el.resumeBtn.disabled = false;
+    el.recoveryResumeBtn.disabled = false;
+    el.deleteScanBtn.hidden = isRunning;
+
+    if (isResumable) {
+      const verb = progress.status === "interrupted" ? "interrupted" : "paused";
+      el.recoveryBannerText.textContent =
+        `Scan #${progress.id} ${verb} at ${fmtNum(progress.completed)} / ${fmtNum(progress.total)} ` +
+        `(${progress.percent.toFixed(1)}%, ${fmtNum(progress.succeeded)} hits preserved). Ready to resume.`;
+      el.recoveryBanner.hidden = false;
+    } else {
+      el.recoveryBanner.hidden = true;
+    }
 
     el.progressRatio.textContent = `${fmtNum(progress.completed)} / ${fmtNum(progress.total)}`;
     el.progressPercent.textContent = `${progress.percent.toFixed(1)}%`;
@@ -544,7 +588,9 @@
         replaceResults(parsed.data.results || []);
         if (parsed.data.progress.status !== "running") {
           es.close();
-          el.streamModeBadge.textContent = "Completed";
+          el.streamModeBadge.textContent = parsed.data.progress.resumable
+            ? "Checkpointed"
+            : "Completed";
           refreshHistory();
         }
       }
@@ -629,6 +675,52 @@
     runPreview();
   }
 
+  function collectFormConfig() {
+    return {
+      target_url: el.targetUrlInput.value.trim(),
+      ip_ranges: el.ipRanges.value,
+      ports: el.portsInput.value,
+      concurrency: Number(el.concurrency.value) || 128,
+      timeout_ms: Number(el.timeoutMs.value) || 3000,
+      user_agent: el.userAgent.value.trim(),
+      insecure_tls: el.insecureTls.checked,
+      record_failures: el.recordFailures.checked,
+    };
+  }
+
+  function applyConfigToForm(cfg) {
+    if (!cfg) return;
+    el.targetUrlDisplay.textContent = cfg.target_url || "";
+    el.targetUrlInput.value = cfg.target_url || "";
+    el.ipRanges.value = cfg.ip_ranges || "";
+    el.portsInput.value = cfg.ports || "";
+    el.concurrency.value = cfg.concurrency ?? 128;
+    el.timeoutMs.value = cfg.timeout_ms ?? 3000;
+    el.userAgent.value = cfg.user_agent || "";
+    el.insecureTls.checked = Boolean(cfg.insecure_tls);
+    el.recordFailures.checked = Boolean(cfg.record_failures);
+  }
+
+  async function resumeActiveScan() {
+    if (!state.activeScanId) return;
+    el.resumeBtn.disabled = true;
+    el.recoveryResumeBtn.disabled = true;
+    try {
+      const resumed = await apiJson(
+        `/api/scans/${encodeURIComponent(state.activeScanId)}/resume`,
+        { method: "POST" }
+      );
+      renderProgress(resumed.progress);
+      await refreshHistory();
+      attachToScan(resumed.progress.id);
+      showToast(`Resumed scan #${resumed.progress.id}`);
+    } catch (err) {
+      showToast(err.message);
+      el.resumeBtn.disabled = false;
+      el.recoveryResumeBtn.disabled = false;
+    }
+  }
+
   function bindEvents() {
     el.presetDefault.addEventListener("click", () => applyPreset("default"));
     el.presetCfV4.addEventListener("click", () => applyPreset("cfv4"));
@@ -693,7 +785,67 @@
         await apiJson(`/api/scans/${encodeURIComponent(state.activeScanId)}/cancel`, {
           method: "POST",
         });
-        showToast(`Cancelled scan #${state.activeScanId}`);
+        showToast(`Stopped scan #${state.activeScanId} (checkpoint saved)`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    el.resumeBtn.addEventListener("click", resumeActiveScan);
+    el.recoveryResumeBtn.addEventListener("click", resumeActiveScan);
+
+    el.saveConfigBtn.addEventListener("click", async () => {
+      showFormError("");
+      el.saveConfigBtn.disabled = true;
+      try {
+        const res = await apiJson("/api/config", {
+          method: "PUT",
+          body: JSON.stringify(collectFormConfig()),
+        });
+        applyConfigToForm(res.config);
+        await runPreview();
+        showToast("Config saved to disk");
+      } catch (err) {
+        showFormError(err.message);
+      } finally {
+        el.saveConfigBtn.disabled = false;
+      }
+    });
+
+    el.resetConfigBtn.addEventListener("click", async () => {
+      showFormError("");
+      el.resetConfigBtn.disabled = true;
+      try {
+        const res = await apiJson("/api/config/reset", { method: "POST" });
+        applyConfigToForm(res.config);
+        await runPreview();
+        showToast("Config reset to defaults");
+      } catch (err) {
+        showFormError(err.message);
+      } finally {
+        el.resetConfigBtn.disabled = false;
+      }
+    });
+
+    el.deleteScanBtn.addEventListener("click", async () => {
+      if (!state.activeScanId) return;
+      const deletingId = state.activeScanId;
+      try {
+        await apiJson(`/api/scans/${encodeURIComponent(deletingId)}`, {
+          method: "DELETE",
+        });
+        closeStreams();
+        state.activeScanId = null;
+        replaceResults([]);
+        state.recentFailures = [];
+        renderErrorsTable();
+        renderProgress(null);
+        await refreshHistory();
+        const scansData = await apiJson("/api/scans");
+        if (scansData.scans && scansData.scans.length > 0) {
+          attachToScan(scansData.scans[0].id);
+        }
+        showToast(`Deleted scan #${deletingId}`);
       } catch (err) {
         showToast(err.message);
       }
@@ -850,15 +1002,18 @@
   async function init() {
     bindEvents();
     try {
-      const defaults = await apiJson("/api/defaults");
+      const [defaults, cfgResp] = await Promise.all([
+        apiJson("/api/defaults"),
+        apiJson("/api/config"),
+      ]);
       state.defaults = defaults;
-      el.targetUrlDisplay.textContent = defaults.target_url;
-      el.targetUrlInput.value = defaults.target_url;
-      el.ipRanges.value = defaults.default_ip_ranges;
-      el.portsInput.value = defaults.default_ports;
-      el.concurrency.value = defaults.default_concurrency;
-      el.timeoutMs.value = defaults.default_timeout_ms;
-      el.userAgent.value = defaults.default_user_agent;
+      if (cfgResp.config_path) {
+        el.configPathText.textContent = cfgResp.config_path;
+        el.configPathText.title = `Config file: ${cfgResp.config_path}`;
+      } else {
+        el.configPathText.textContent = "In-memory config";
+      }
+      applyConfigToForm(cfgResp.config);
       await runPreview();
 
       await refreshHistory();

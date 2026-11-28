@@ -15,7 +15,9 @@ use tokio_rustls::TlsAcceptor;
 
 use customscanner::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS};
 use customscanner::probe::{Prober, TARGET_HOST, TARGET_URL};
-use customscanner::scanner::{ScanManager, ScanRequest, ScanStatus};
+use customscanner::scanner::{ErrorBreakdown, ScanManager, ScanRequest, ScanResult, ScanStatus};
+use customscanner::storage::{ScanCheckpoint, Storage};
+use customscanner::trace::TraceFields;
 use customscanner::web::build_router;
 
 const SAMPLE_TRACE: &str = "\
@@ -313,4 +315,210 @@ async fn web_ui_and_api_end_to_end() {
         "endpoint,target_ip,port,latency_ms,status_code,ip,colo,http,tls,sni,visit_scheme"
     ));
     assert!(csv_body.contains(&format!("127.0.0.1:{mock_port}")));
+}
+
+#[tokio::test]
+async fn config_persistence_across_restarts() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("customscanner-persist-{}", uuid::Uuid::new_v4()));
+
+    // First run: save custom config via HTTP API.
+    {
+        let storage = Storage::new(tmp_dir.clone(), None).unwrap();
+        let manager = ScanManager::with_storage(storage).unwrap();
+        let app = build_router(manager);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let payload = serde_json::json!({
+            "target_url": "https://www.cloudflare.com/cdn-cgi/trace",
+            "ip_ranges": "104.18.6.137, 104.18.7.137",
+            "ports": "443, 8443",
+            "concurrency": 64,
+            "timeout_ms": 2500,
+            "user_agent": "PersistentAgent/2.0",
+            "insecure_tls": true,
+            "record_failures": true
+        })
+        .to_string();
+        let (st, body) = http_request(addr, Method::PUT, "/api/config", Some(payload)).await;
+        assert_eq!(st, StatusCode::OK, "save config failed: {body}");
+    }
+
+    // Second run (simulated restart): reload from same data dir and verify config persisted.
+    {
+        let storage = Storage::new(tmp_dir.clone(), None).unwrap();
+        let manager = ScanManager::with_storage(storage).unwrap();
+        let app = build_router(manager);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (st, body) = http_request(addr, Method::GET, "/api/config", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["persistent"], true);
+        assert_eq!(
+            json["config"]["target_url"],
+            "https://www.cloudflare.com/cdn-cgi/trace"
+        );
+        assert_eq!(json["config"]["ip_ranges"], "104.18.6.137, 104.18.7.137");
+        assert_eq!(json["config"]["ports"], "443, 8443");
+        assert_eq!(json["config"]["concurrency"], 64);
+        assert_eq!(json["config"]["user_agent"], "PersistentAgent/2.0");
+        assert_eq!(json["config"]["insecure_tls"], true);
+
+        let (st, _) = http_request(addr, Method::POST, "/api/config/reset", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, reset_body) = http_request(addr, Method::GET, "/api/config", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let reset_json: serde_json::Value = serde_json::from_str(&reset_body).unwrap();
+        assert_eq!(reset_json["config"]["target_url"], TARGET_URL);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn interrupted_scan_recovers_and_resumes_without_duplicates() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("customscanner-recover-{}", uuid::Uuid::new_v4()));
+    let (port_a, _rx_a) = spawn_mock_cf_tls_server().await;
+    let (port_b, _rx_b) = spawn_mock_cf_tls_server().await;
+
+    // Simulate a crash mid-scan: status still `running` on disk, index 0 already completed
+    // and flushed to `results.ndjson`, index 1 not yet probed.
+    let storage = Storage::new(tmp_dir.clone(), None).unwrap();
+    let scan_id = "crash001".to_string();
+    let cfg = ScanRequest {
+        target_url: TARGET_URL.into(),
+        ip_ranges: "127.0.0.1".into(),
+        ports: format!("{port_a}, {port_b}"),
+        concurrency: 2,
+        timeout_ms: 3000,
+        user_agent: "RecoveryAgent/1.0".into(),
+        insecure_tls: true,
+        record_failures: false,
+    };
+    let checkpoint = ScanCheckpoint {
+        version: ScanCheckpoint::current_version(),
+        id: scan_id.clone(),
+        status: ScanStatus::Running,
+        config: cfg,
+        total_ips: "1".into(),
+        port_count: 2,
+        total: 2,
+        committed_index: 1,
+        completed_ranges: Vec::new(),
+        succeeded: 1,
+        failed: 0,
+        elapsed_ms: 150,
+        started_at_unix_ms: 1_700_000_000_000,
+        finished_at_unix_ms: None,
+        updated_at_unix_ms: 1_700_000_000_150,
+        errors: ErrorBreakdown::default(),
+    };
+    storage.save_checkpoint(&checkpoint).unwrap();
+    storage
+        .append_result(
+            &scan_id,
+            &ScanResult {
+                target_ip: "127.0.0.1".into(),
+                port: port_a,
+                endpoint: format!("127.0.0.1:{port_a}"),
+                latency_ms: 42,
+                status_code: 200,
+                trace: TraceFields {
+                    ip: "203.0.113.42".into(),
+                    colo: "SJC".into(),
+                    http: "http/1.1".into(),
+                    tls: "TLSv1.3".into(),
+                    sni: "plaintext".into(),
+                    visit_scheme: "https".into(),
+                },
+            },
+        )
+        .unwrap();
+
+    // Restart server against the same storage directory.
+    let restarted_storage = Storage::new(tmp_dir.clone(), None).unwrap();
+    let manager = ScanManager::with_storage(restarted_storage).unwrap();
+    let app = build_router(manager);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Verify scan was automatically detected as `interrupted` and `resumable`.
+    let (st, detail_body) =
+        http_request(addr, Method::GET, &format!("/api/scans/{scan_id}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let detail: serde_json::Value = serde_json::from_str(&detail_body).unwrap();
+    assert_eq!(detail["progress"]["status"], "interrupted");
+    assert_eq!(detail["progress"]["resumable"], true);
+    assert_eq!(detail["progress"]["completed"], 1);
+    assert_eq!(detail["progress"]["succeeded"], 1);
+
+    // Resume the interrupted scan.
+    let (st, resume_body) = http_request(
+        addr,
+        Method::POST,
+        &format!("/api/scans/{scan_id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resume failed: {resume_body}");
+
+    // Poll until completed.
+    let mut done = false;
+    for _ in 0..40 {
+        let (st, body) =
+            http_request(addr, Method::GET, &format!("/api/scans/{scan_id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let d: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if d["progress"]["status"] == "completed" {
+            assert_eq!(d["progress"]["completed"], 2);
+            assert_eq!(d["progress"]["succeeded"], 2);
+            assert_eq!(d["progress"]["resumable"], false);
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(done, "resumed scan did not complete in time");
+
+    // Verify both endpoints exist with zero duplicates.
+    let (st, res_body) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/scans/{scan_id}/results"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let res_json: serde_json::Value = serde_json::from_str(&res_body).unwrap();
+    assert_eq!(res_json["total"], 2);
+    let endpoints: Vec<&str> = res_json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["endpoint"].as_str().unwrap())
+        .collect();
+    assert!(endpoints.contains(&format!("127.0.0.1:{port_a}").as_str()));
+    assert!(endpoints.contains(&format!("127.0.0.1:{port_b}").as_str()));
+
+    // Verify a subsequent restart loads the finished scan cleanly from disk.
+    let final_storage = Storage::new(tmp_dir.clone(), None).unwrap();
+    let final_manager = ScanManager::with_storage(final_storage).unwrap();
+    let loaded_job = final_manager.get(&scan_id).await.unwrap();
+    assert_eq!(loaded_job.status().await, ScanStatus::Completed);
+    assert_eq!(loaded_job.results().await.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -137,6 +137,14 @@
           <button type="submit" id="startBtn" class="btn btn-primary">Start Scan</button>
           <button type="button" id="stopBtn" class="btn btn-danger" disabled>Stop Scan</button>
         </div>
+
+        <div class="config-persist-bar">
+          <span id="configPathText" class="config-path mono" title="Persisted configuration file">config.json</span>
+          <div class="config-persist-actions">
+            <button type="button" id="saveConfigBtn" class="btn-chip">Save Config</button>
+            <button type="button" id="resetConfigBtn" class="btn-chip btn-chip-muted">Reset</button>
+          </div>
+        </div>
       </form>
 
       <details class="single-probe-box">
@@ -161,8 +169,15 @@
           </div>
           <div class="telemetry-controls">
             <span id="streamModeBadge" class="stream-pill">Standby</span>
+            <button type="button" id="resumeBtn" class="btn-chip btn-chip-accent" hidden>Resume Scan</button>
             <button type="button" id="refreshBtn" class="btn-chip" disabled>Fetch Progress</button>
+            <button type="button" id="deleteScanBtn" class="btn-chip btn-chip-muted" hidden title="Delete saved scan from history and disk">Delete</button>
           </div>
+        </div>
+
+        <div id="recoveryBanner" class="recovery-banner" hidden>
+          <span id="recoveryBannerText"></span>
+          <button type="button" id="recoveryResumeBtn" class="btn-chip btn-chip-accent">Resume Now</button>
         </div>
 
         <div class="progress-block">

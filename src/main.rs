@@ -1,28 +1,44 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use customscanner::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS};
-use customscanner::probe::{DEFAULT_USER_AGENT, TARGET_URL};
 use customscanner::scanner::{
-    DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_MS, ScanManager, ScanRequest, ScanStatus,
-    format_results_csv, format_results_txt,
+    ScanManager, ScanRequest, ScanStatus, format_results_csv, format_results_txt,
 };
+use customscanner::storage::{DEFAULT_DATA_DIR, Storage};
 use customscanner::web::build_router;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "customscanner",
     version,
-    about = "Batch Cloudflare trace scanner with custom IPv4/IPv6 ranges, custom ports, custom UA, and embedded Web UI"
+    about = "Batch Cloudflare trace scanner with custom IPv4/IPv6 ranges, custom ports, custom UA, persistent config, interruption recovery, and embedded Web UI"
 )]
 struct Cli {
     /// Address to bind the embedded Web UI server when no subcommand is given
     #[arg(long, env = "CUSTOMSCANNER_LISTEN", default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
+
+    /// Directory for persisted config and scan recovery checkpoints
+    #[arg(
+        long,
+        global = true,
+        env = "CUSTOMSCANNER_DATA_DIR",
+        default_value = DEFAULT_DATA_DIR
+    )]
+    data_dir: PathBuf,
+
+    /// Custom config JSON file path (defaults to <data-dir>/config.json)
+    #[arg(long, global = true, env = "CUSTOMSCANNER_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Automatically resume interrupted scans on server startup
+    #[arg(long, env = "CUSTOMSCANNER_AUTO_RESUME", default_value_t = false)]
+    auto_resume: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -35,36 +51,44 @@ enum Commands {
         /// Address to bind (e.g. 127.0.0.1:8080 or 0.0.0.0:8080)
         #[arg(long, env = "CUSTOMSCANNER_LISTEN", default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+
+        /// Automatically resume interrupted scans on startup
+        #[arg(long, env = "CUSTOMSCANNER_AUTO_RESUME", default_value_t = false)]
+        auto_resume: bool,
     },
-    /// Execute a headless batch scan directly from the CLI
+    /// Execute or resume a headless batch scan directly from the CLI
     Scan {
-        /// Target HTTPS URL (must start with https://)
-        #[arg(long = "url", default_value = TARGET_URL)]
-        target_url: String,
+        /// Resume an interrupted or cancelled scan by ID
+        #[arg(long)]
+        resume: Option<String>,
 
-        /// IPv4/IPv6 addresses, CIDRs, or ranges (e.g. 103.117.100.0/24–103.117.103.0/24)
-        #[arg(long, default_value = DEFAULT_IP_RANGES)]
-        ips: String,
+        /// Target HTTPS URL (must start with https://; defaults to persisted config)
+        #[arg(long = "url")]
+        target_url: Option<String>,
 
-        /// Comma-separated ports or port ranges (e.g. 443,8443,8080-8085)
-        #[arg(long, default_value = DEFAULT_PORTS)]
-        ports: String,
+        /// IPv4/IPv6 addresses, CIDRs, or ranges (defaults to persisted config)
+        #[arg(long)]
+        ips: Option<String>,
 
-        /// Concurrent worker count (1..=5000)
-        #[arg(short = 'c', long, default_value_t = DEFAULT_CONCURRENCY)]
-        concurrency: usize,
+        /// Comma-separated ports or port ranges (defaults to persisted config)
+        #[arg(long)]
+        ports: Option<String>,
 
-        /// Per-request timeout in milliseconds
-        #[arg(short = 't', long, default_value_t = DEFAULT_TIMEOUT_MS)]
-        timeout_ms: u64,
+        /// Concurrent worker count (1..=5000; defaults to persisted config)
+        #[arg(short = 'c', long)]
+        concurrency: Option<usize>,
 
-        /// Custom User-Agent header
-        #[arg(long = "ua", default_value = DEFAULT_USER_AGENT)]
-        user_agent: String,
+        /// Per-request timeout in milliseconds (defaults to persisted config)
+        #[arg(short = 't', long)]
+        timeout_ms: Option<u64>,
+
+        /// Custom User-Agent header (defaults to persisted config)
+        #[arg(long = "ua")]
+        user_agent: Option<String>,
 
         /// Skip TLS certificate validation
-        #[arg(long, default_value_t = false)]
-        insecure_tls: bool,
+        #[arg(long)]
+        insecure_tls: Option<bool>,
 
         /// Output format
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
@@ -93,11 +117,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let storage = Storage::new(cli.data_dir, cli.config).map_err(std::io::Error::other)?;
+    let manager = ScanManager::with_storage(storage).map_err(std::io::Error::other)?;
 
     match cli.command {
-        None => run_server(cli.listen).await?,
-        Some(Commands::Serve { listen }) => run_server(listen).await?,
+        None => run_server(manager, cli.listen, cli.auto_resume).await?,
+        Some(Commands::Serve {
+            listen,
+            auto_resume,
+        }) => run_server(manager, listen, auto_resume).await?,
         Some(Commands::Scan {
+            resume,
             target_url,
             ips,
             ports,
@@ -107,56 +137,110 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             insecure_tls,
             format,
         }) => {
-            run_cli_scan(
-                ScanRequest {
-                    target_url,
-                    ip_ranges: ips,
-                    ports,
-                    concurrency,
-                    timeout_ms,
-                    user_agent,
-                    insecure_tls,
+            if let Some(scan_id) = resume {
+                run_cli_resume(manager, &scan_id, format).await?;
+            } else {
+                let cfg = manager.config().await;
+                let req = ScanRequest {
+                    target_url: target_url.unwrap_or(cfg.target_url),
+                    ip_ranges: ips.unwrap_or(cfg.ip_ranges),
+                    ports: ports.unwrap_or(cfg.ports),
+                    concurrency: concurrency.unwrap_or(cfg.concurrency),
+                    timeout_ms: timeout_ms.unwrap_or(cfg.timeout_ms),
+                    user_agent: user_agent.unwrap_or(cfg.user_agent),
+                    insecure_tls: insecure_tls.unwrap_or(cfg.insecure_tls),
                     record_failures: false,
-                },
-                format,
-            )
-            .await?;
+                };
+                run_cli_scan(manager, req, format).await?;
+            }
         }
     }
 
     Ok(())
 }
 
-async fn run_server(listen: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
-    let manager = ScanManager::new();
-    let app = build_router(manager);
+async fn run_server(
+    manager: ScanManager,
+    listen: SocketAddr,
+    auto_resume: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some((cfg_path, data_dir)) = manager.storage_paths() {
+        tracing::info!("Config file: {cfg_path}");
+        tracing::info!("Checkpoint storage: {data_dir}");
+    }
+
+    let persisted = manager.list_progress().await;
+    let interrupted_count = persisted
+        .iter()
+        .filter(|p| p.status == ScanStatus::Interrupted)
+        .count();
+    if interrupted_count > 0 {
+        if auto_resume {
+            let resumed = manager.auto_resume_interrupted().await;
+            tracing::info!("Auto-resumed {} interrupted scan(s): {:?}", resumed.len(), resumed);
+        } else {
+            tracing::info!(
+                "Recovered {interrupted_count} interrupted scan(s) from disk (resume via Web UI or POST /api/scans/{{id}}/resume)"
+            );
+        }
+    }
+
+    let app = build_router(manager.clone());
     let listener = TcpListener::bind(listen).await?;
     let bound = listener.local_addr()?;
 
     tracing::info!("CustomScanner Web UI listening on http://{bound}");
-    tracing::info!("Default target endpoint: {TARGET_URL}");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    tracing::info!("Shutting down and checkpointing active scans...");
+    manager.shutdown_and_checkpoint().await;
     Ok(())
 }
 
 async fn run_cli_scan(
+    manager: ScanManager,
     req: ScanRequest,
     format: OutputFormat,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let manager = ScanManager::new();
     let job = manager
         .start_scan(req)
         .await
         .map_err(std::io::Error::other)?;
-    let cancel_job = job.clone();
+    eprintln!(
+        "Scan #{} started ({} targets). Press Ctrl+C to interrupt and save checkpoint.",
+        job.id, job.total
+    );
+    wait_and_output_cli(job, format).await
+}
 
+async fn run_cli_resume(
+    manager: ScanManager,
+    scan_id: &str,
+    format: OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job = manager
+        .resume_scan(scan_id)
+        .await
+        .map_err(std::io::Error::other)?;
+    let p = job.progress().await;
+    eprintln!(
+        "Resuming scan #{} from {}/{} ({} hits already saved).",
+        job.id, p.completed, p.total, p.succeeded
+    );
+    wait_and_output_cli(job, format).await
+}
+
+async fn wait_and_output_cli(
+    job: std::sync::Arc<customscanner::scanner::ScanJob>,
+    format: OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let interrupt_job = job.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        cancel_job.cancel();
+        interrupt_job.interrupt();
     });
 
     loop {
@@ -167,6 +251,12 @@ async fn run_cli_scan(
         );
         if p.status != ScanStatus::Running {
             eprintln!();
+            if p.resumable {
+                eprintln!(
+                    "Checkpoint saved ({}/{}). Resume with: customscanner scan --resume {}",
+                    p.completed, p.total, p.id
+                );
+            }
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;

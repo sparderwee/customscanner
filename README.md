@@ -18,7 +18,9 @@ A single-binary Rust batch HTTPS scanner with an embedded Web UI that probes `ht
     "visit_scheme": "https"
   }
   ```
-- **Embedded Web UI & API**: Zero external runtime assets or CDNs. Provides target validation preview, live SSE progress + polling fallback, sortable/filterable results table, single-endpoint quick prober, and JSON/CSV/TXT export.
+- **Persistent Configuration File**: Saves target URL, IP ranges, ports, concurrency, timeout, User-Agent, and options atomically to `config.json` (customizable via `--data-dir` / `--config`) and reloads them automatically on startup.
+- **Interruption Recovery & Checkpointing**: Flushes every discovered hit immediately to append-only `results.ndjson` and saves exact interval checkpoints to `checkpoint.json` periodically and on `SIGINT`/`SIGTERM`. Crashed or stopped scans recover automatically on restart and resume without skipping targets or duplicating hits.
+- **Embedded Web UI & API**: Zero external runtime assets or CDNs. Provides target validation preview, config persistence controls, interrupted-scan recovery banner & Resume button, live SSE progress + polling fallback, sortable/filterable results table, single-endpoint quick prober, and JSON/CSV/TXT export.
 - **GitHub Actions Builds**: Automatically formats, lints, tests, and builds release binaries for Linux (`x86_64` musl static & `aarch64`), macOS (`aarch64`), and Windows (`x86_64`) on every push, plus tagged GitHub Releases.
 
 ## Usage
@@ -26,12 +28,13 @@ A single-binary Rust batch HTTPS scanner with an embedded Web UI that probes `ht
 ### Run Embedded Web UI (default)
 
 ```bash
-./customscanner --listen 127.0.0.1:8080
+./customscanner --listen 127.0.0.1:8080 --data-dir ./customscanner-data
 ```
 
+Add `--auto-resume` to automatically resume any interrupted scans on startup.
 Open `http://127.0.0.1:8080` in your browser.
 
-### Headless CLI Batch Scan
+### Headless CLI Batch Scan & Recovery
 
 ```bash
 ./customscanner scan \
@@ -42,6 +45,9 @@ Open `http://127.0.0.1:8080` in your browser.
   --timeout-ms 3000 \
   --ua "CustomScanner/1.0" \
   --format json
+
+# Resume an interrupted scan from its saved checkpoint:
+./customscanner scan --resume <scan_id>
 ```
 
 ## HTTP API
@@ -49,16 +55,20 @@ Open `http://127.0.0.1:8080` in your browser.
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/` | Embedded Web UI |
-| `GET` | `/api/defaults` | Default target URL and default IP ranges/ports |
+| `GET` | `/api/defaults` | Built-in default target URL, IP ranges, and ports |
+| `GET` | `/api/config` | Read persisted `config.json` settings and storage paths |
+| `PUT` | `/api/config` | Validate and save settings to `config.json` |
+| `POST` | `/api/config/reset` | Reset `config.json` to built-in defaults |
 | `POST` | `/api/preview` | Validate target URL, IP ranges & ports and auto-calculate target counts |
 | `POST` | `/api/probe` | Immediately probe a single `ip` and `port` |
 | `POST` | `/api/scans` | Start a new batch scan |
-| `GET` | `/api/scans` | List recent scans and progress summaries |
+| `GET` | `/api/scans` | List recent and recovered scans |
 | `GET` | `/api/scans/{id}` | Fetch detailed scan progress and recent error samples |
 | `GET` | `/api/scans/{id}/results` | Fetch results (`?format=json\|csv\|txt`, `?colo=`, `?port=`, `?q=`) |
 | `GET` | `/api/scans/{id}/events` | Server-Sent Events stream (`snapshot`, `progress`, `hit`, `done`) |
-| `POST` | `/api/scans/{id}/cancel` | Cancel an active scan |
-| `DELETE` | `/api/scans/{id}` | Remove a finished scan from history |
+| `POST` | `/api/scans/{id}/cancel` | Stop an active scan and persist its checkpoint |
+| `POST` | `/api/scans/{id}/resume` | Resume an interrupted or cancelled scan from its checkpoint |
+| `DELETE` | `/api/scans/{id}` | Remove a non-running scan from history and disk |
 
 ## Building on GitHub
 

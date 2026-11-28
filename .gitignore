@@ -1,5 +1,6 @@
 /target
 Cargo.lock
+/customscanner-data
 .DS_Store
 *.swp
 *.log
