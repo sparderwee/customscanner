@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS, IpRangeSet, format_endpoint, parse_ports};
-use crate::probe::{DEFAULT_USER_AGENT, Prober, TARGET_HOST, TARGET_URL};
+use crate::probe::{DEFAULT_USER_AGENT, Prober, TARGET_HOST, TARGET_URL, TargetUrl};
 use crate::scanner::{
     DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_MS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
     ScanEvent, ScanJob, ScanManager, ScanRequest, ScanResult, ScanStatus, format_results_csv,
@@ -103,6 +103,8 @@ async fn get_defaults() -> Json<DefaultsResponse> {
 
 #[derive(Deserialize)]
 struct PreviewRequest {
+    #[serde(default)]
+    target_url: String,
     ip_ranges: String,
     ports: String,
 }
@@ -110,6 +112,7 @@ struct PreviewRequest {
 #[derive(Serialize)]
 struct PreviewResponse {
     ok: bool,
+    target_url: String,
     ipv4_count: String,
     ipv6_count: String,
     total_ips: String,
@@ -120,11 +123,29 @@ struct PreviewResponse {
 }
 
 async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewResponse> {
+    let parsed_target = match TargetUrl::parse(&req.target_url) {
+        Ok(t) => t,
+        Err(msg) => {
+            return Json(PreviewResponse {
+                ok: false,
+                target_url: req.target_url,
+                ipv4_count: "0".into(),
+                ipv6_count: "0".into(),
+                total_ips: "0".into(),
+                port_count: 0,
+                total_targets: "0".into(),
+                sample_endpoints: Vec::new(),
+                error: Some(msg),
+            });
+        }
+    };
+
     let ranges = match IpRangeSet::parse(&req.ip_ranges) {
         Ok(r) => r,
         Err(e) => {
             return Json(PreviewResponse {
                 ok: false,
+                target_url: parsed_target.url,
                 ipv4_count: "0".into(),
                 ipv6_count: "0".into(),
                 total_ips: "0".into(),
@@ -141,6 +162,7 @@ async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewRespons
         Err(e) => {
             return Json(PreviewResponse {
                 ok: false,
+                target_url: parsed_target.url,
                 ipv4_count: ranges.ipv4_count().to_string(),
                 ipv6_count: ranges.ipv6_count().to_string(),
                 total_ips: ranges.total_ips().to_string(),
@@ -163,6 +185,7 @@ async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewRespons
 
     Json(PreviewResponse {
         ok: !overflows,
+        target_url: parsed_target.url,
         ipv4_count: ranges.ipv4_count().to_string(),
         ipv6_count: ranges.ipv6_count().to_string(),
         total_ips: ranges.total_ips().to_string(),
@@ -181,6 +204,8 @@ async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewRespons
 
 #[derive(Deserialize)]
 struct SingleProbeRequest {
+    #[serde(default)]
+    target_url: String,
     ip: String,
     port: u16,
     #[serde(default)]
@@ -194,6 +219,7 @@ struct SingleProbeRequest {
 #[derive(Serialize)]
 struct SingleProbeResponse {
     ok: bool,
+    target_url: String,
     target_ip: String,
     port: u16,
     endpoint: String,
@@ -228,6 +254,7 @@ async fn single_probe(Json(req): Json<SingleProbeRequest>) -> Response {
         req.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
     };
     let prober = match Prober::new(
+        &req.target_url,
         &req.user_agent,
         Duration::from_millis(timeout_ms),
         req.insecure_tls,
@@ -242,10 +269,12 @@ async fn single_probe(Json(req): Json<SingleProbeRequest>) -> Response {
         }
     };
 
+    let target_url = prober.target_url().to_string();
     let endpoint = format_endpoint(ip, req.port);
     match prober.probe(ip, req.port).await {
         Ok(success) => Json(SingleProbeResponse {
             ok: true,
+            target_url,
             target_ip: ip.to_string(),
             port: req.port,
             endpoint,
@@ -257,6 +286,7 @@ async fn single_probe(Json(req): Json<SingleProbeRequest>) -> Response {
         .into_response(),
         Err(err) => Json(SingleProbeResponse {
             ok: false,
+            target_url,
             target_ip: ip.to_string(),
             port: req.port,
             endpoint,

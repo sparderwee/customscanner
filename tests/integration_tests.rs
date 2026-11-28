@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
 use customscanner::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS};
-use customscanner::probe::{Prober, TARGET_HOST};
+use customscanner::probe::{Prober, TARGET_HOST, TARGET_URL};
 use customscanner::scanner::{ScanManager, ScanRequest, ScanStatus};
 use customscanner::web::build_router;
 
@@ -34,10 +34,13 @@ sni=plaintext
 warp=off
 ";
 
-async fn spawn_mock_cf_tls_server() -> (u16, oneshot::Receiver<(Option<String>, String)>) {
+async fn spawn_mock_tls_server_for_host(
+    cert_host: &str,
+    body_text: &'static str,
+) -> (u16, oneshot::Receiver<(Option<String>, String)>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let certified = rcgen::generate_simple_self_signed(vec![TARGET_HOST.to_string()])
+    let certified = rcgen::generate_simple_self_signed(vec![cert_host.to_string()])
         .expect("generate self-signed cert");
     let cert_der = certified.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
@@ -76,8 +79,8 @@ async fn spawn_mock_cf_tls_server() -> (u16, oneshot::Receiver<(Option<String>, 
 
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    SAMPLE_TRACE.len(),
-                    SAMPLE_TRACE
+                    body_text.len(),
+                    body_text
                 );
                 let _ = tls.write_all(response.as_bytes()).await;
                 let _ = tls.shutdown().await;
@@ -86,6 +89,10 @@ async fn spawn_mock_cf_tls_server() -> (u16, oneshot::Receiver<(Option<String>, 
     });
 
     (port, rx)
+}
+
+async fn spawn_mock_cf_tls_server() -> (u16, oneshot::Receiver<(Option<String>, String)>) {
+    spawn_mock_tls_server_for_host(TARGET_HOST, SAMPLE_TRACE).await
 }
 
 async fn http_request(
@@ -124,7 +131,7 @@ async fn http_request(
 #[tokio::test]
 async fn prober_uses_custom_ip_port_sni_host_and_ua() {
     let (mock_port, capture_rx) = spawn_mock_cf_tls_server().await;
-    let prober = Prober::new("CustomTestUA/9.9", Duration::from_secs(3), true)
+    let prober = Prober::new(TARGET_URL, "CustomTestUA/9.9", Duration::from_secs(3), true)
         .expect("construct insecure prober");
 
     let success = prober
@@ -152,6 +159,36 @@ async fn prober_uses_custom_ip_port_sni_host_and_ua() {
         lower.contains("user-agent: customtestua/9.9\r\n"),
         "expected custom UA, got: {raw_req}"
     );
+}
+
+#[tokio::test]
+async fn prober_supports_custom_https_target_urls() {
+    let (mock_port, capture_rx) =
+        spawn_mock_tls_server_for_host("custom.example.test", "ok").await;
+    let prober = Prober::new(
+        "https://custom.example.test/health?check=1",
+        "CustomUrlAgent/1.0",
+        Duration::from_secs(3),
+        true,
+    )
+    .expect("construct custom URL prober");
+
+    let success = prober
+        .probe(IpAddr::V4(Ipv4Addr::LOCALHOST), mock_port)
+        .await
+        .expect("probe against custom HTTPS endpoint should succeed");
+
+    assert_eq!(success.status_code, 200);
+    assert_eq!(success.trace.ip, "127.0.0.1");
+    assert_eq!(success.trace.http, "http/1.1");
+    assert_eq!(success.trace.tls, "TLSv1.3");
+    assert_eq!(success.trace.visit_scheme, "https");
+
+    let (sni, raw_req) = capture_rx.await.expect("receive captured custom request");
+    assert_eq!(sni.as_deref(), Some("custom.example.test"));
+    let lower = raw_req.to_ascii_lowercase();
+    assert!(raw_req.starts_with("GET /health?check=1 HTTP/1.1\r\n"));
+    assert!(lower.contains("host: custom.example.test\r\n"));
 }
 
 #[tokio::test]
@@ -194,8 +231,21 @@ async fn web_ui_and_api_end_to_end() {
     assert_eq!(preview["port_count"], 29);
     assert_eq!(preview["total_targets"], "244992");
 
+    // Preview rejects non-https target URL
+    let bad_preview = serde_json::json!({
+        "target_url": "http://crypto.cloudflare.com/cdn-cgi/trace",
+        "ip_ranges": "127.0.0.1",
+        "ports": "443"
+    })
+    .to_string();
+    let (status, body) = http_request(addr, Method::POST, "/api/preview", Some(bad_preview)).await;
+    assert_eq!(status, StatusCode::OK);
+    let bad_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(bad_json["ok"], false);
+
     // Start a real scan against our local TLS mock on custom port
     let scan_req = ScanRequest {
+        target_url: TARGET_URL.into(),
         ip_ranges: "127.0.0.1".into(),
         ports: mock_port.to_string(),
         concurrency: 4,

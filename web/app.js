@@ -22,7 +22,8 @@
   };
 
   const el = {
-    targetUrl: document.getElementById("targetUrl"),
+    targetUrlDisplay: document.getElementById("targetUrlDisplay"),
+    targetUrlInput: document.getElementById("targetUrlInput"),
     scanHistory: document.getElementById("scanHistory"),
     globalStatusBadge: document.getElementById("globalStatusBadge"),
     globalStatusText: document.getElementById("globalStatusText"),
@@ -165,6 +166,13 @@
   }
 
   async function runPreview() {
+    const targetUrl = el.targetUrlInput.value.trim();
+    if (targetUrl) {
+      el.targetUrlDisplay.textContent = targetUrl;
+    } else if (state.defaults) {
+      el.targetUrlDisplay.textContent = state.defaults.target_url;
+    }
+
     const ipRanges = el.ipRanges.value.trim();
     const ports = el.portsInput.value.trim();
     if (!ipRanges || !ports) {
@@ -181,10 +189,14 @@
       const data = await apiJson("/api/preview", {
         method: "POST",
         body: JSON.stringify({
+          target_url: targetUrl,
           ip_ranges: ipRanges,
           ports,
         }),
       });
+      if (data.target_url) {
+        el.targetUrlDisplay.textContent = data.target_url;
+      }
       el.prevV4.textContent = fmtNum(data.ipv4_count);
       el.prevV6.textContent = fmtNum(data.ipv6_count);
       el.prevPorts.textContent = fmtNum(data.port_count);
@@ -230,6 +242,9 @@
 
     const isRunning = progress.status === "running";
     setStatusBadge(progress.status);
+    if (progress.target_url) {
+      el.targetUrlDisplay.textContent = progress.target_url;
+    }
     el.activeScanId.textContent = `#${progress.id}`;
     el.activeScanId.hidden = false;
     el.refreshBtn.disabled = false;
@@ -620,10 +635,18 @@
     el.presetCfV6.addEventListener("click", () => applyPreset("cfv6"));
     el.presetClear.addEventListener("click", () => applyPreset("clear"));
 
+    el.targetUrlInput.addEventListener("input", schedulePreview);
     el.ipRanges.addEventListener("input", schedulePreview);
     el.portsInput.addEventListener("input", schedulePreview);
 
-    document.querySelectorAll(".ua-presets .link-btn").forEach((btn) => {
+    document.querySelectorAll("[data-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        el.targetUrlInput.value = btn.dataset.target || "";
+        runPreview();
+      });
+    });
+
+    document.querySelectorAll("[data-ua]").forEach((btn) => {
       btn.addEventListener("click", () => {
         el.userAgent.value = btn.dataset.ua || "";
       });
@@ -636,6 +659,7 @@
 
       try {
         const payload = {
+          target_url: el.targetUrlInput.value.trim(),
           ip_ranges: el.ipRanges.value,
           ports: el.portsInput.value,
           concurrency: Number(el.concurrency.value) || 128,
@@ -806,6 +830,7 @@
         const res = await apiJson("/api/probe", {
           method: "POST",
           body: JSON.stringify({
+            target_url: el.targetUrlInput.value.trim(),
             ip,
             port,
             user_agent: el.userAgent.value.trim(),
@@ -827,7 +852,8 @@
     try {
       const defaults = await apiJson("/api/defaults");
       state.defaults = defaults;
-      el.targetUrl.textContent = defaults.target_url;
+      el.targetUrlDisplay.textContent = defaults.target_url;
+      el.targetUrlInput.value = defaults.target_url;
       el.ipRanges.value = defaults.default_ip_ranges;
       el.portsInput.value = defaults.default_ports;
       el.concurrency.value = defaults.default_concurrency;

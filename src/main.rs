@@ -38,6 +38,10 @@ enum Commands {
     },
     /// Execute a headless batch scan directly from the CLI
     Scan {
+        /// Target HTTPS URL (must start with https://)
+        #[arg(long = "url", default_value = TARGET_URL)]
+        target_url: String,
+
         /// IPv4/IPv6 addresses, CIDRs, or ranges (e.g. 103.117.100.0/24–103.117.103.0/24)
         #[arg(long, default_value = DEFAULT_IP_RANGES)]
         ips: String,
@@ -94,6 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => run_server(cli.listen).await?,
         Some(Commands::Serve { listen }) => run_server(listen).await?,
         Some(Commands::Scan {
+            target_url,
             ips,
             ports,
             concurrency,
@@ -104,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }) => {
             run_cli_scan(
                 ScanRequest {
+                    target_url,
                     ip_ranges: ips,
                     ports,
                     concurrency,
@@ -128,7 +134,7 @@ async fn run_server(listen: SocketAddr) -> Result<(), Box<dyn std::error::Error>
     let bound = listener.local_addr()?;
 
     tracing::info!("CustomScanner Web UI listening on http://{bound}");
-    tracing::info!("Fixed target endpoint: {TARGET_URL}");
+    tracing::info!("Default target endpoint: {TARGET_URL}");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

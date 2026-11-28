@@ -13,9 +13,9 @@
         <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-name">CustomScanner</span>
       </div>
-      <div class="target-pill" title="Fixed HTTPS request target (SNI &amp; Host pinned to crypto.cloudflare.com)">
+      <div class="target-pill" title="Active HTTPS target URL (SNI &amp; Host derived from target URL)">
         <span class="target-label">TARGET</span>
-        <code id="targetUrl">https://crypto.cloudflare.com/cdn-cgi/trace</code>
+        <code id="targetUrlDisplay">https://crypto.cloudflare.com/cdn-cgi/trace</code>
       </div>
     </div>
     <div class="topbar-right">
@@ -45,6 +45,22 @@
       </div>
 
       <form id="scanForm" class="form-stack">
+        <div class="field">
+          <div class="field-label-row">
+            <label for="targetUrlInput">Target URL (must start with https://)</label>
+            <div class="ua-presets">
+              <button type="button" class="link-btn target-preset" data-target="https://crypto.cloudflare.com/cdn-cgi/trace">crypto.cf</button>
+              <button type="button" class="link-btn target-preset" data-target="https://www.cloudflare.com/cdn-cgi/trace">www.cf</button>
+            </div>
+          </div>
+          <input
+            id="targetUrlInput"
+            type="text"
+            spellcheck="false"
+            placeholder="https://crypto.cloudflare.com/cdn-cgi/trace"
+          >
+        </div>
+
         <div class="field">
           <div class="field-label-row">
             <label for="ipRanges">IP Ranges (IPv4 / IPv6 / CIDR / start–end)</label>

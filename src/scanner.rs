@@ -24,6 +24,8 @@ const DEFAULT_RECENT_FAILURES: usize = 40;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanRequest {
+    #[serde(default = "default_target_url")]
+    pub target_url: String,
     pub ip_ranges: String,
     pub ports: String,
     #[serde(default = "default_concurrency")]
@@ -36,6 +38,10 @@ pub struct ScanRequest {
     pub insecure_tls: bool,
     #[serde(default)]
     pub record_failures: bool,
+}
+
+fn default_target_url() -> String {
+    TARGET_URL.to_string()
 }
 
 fn default_concurrency() -> usize {
@@ -186,7 +192,7 @@ impl ScanJob {
         ScanProgress {
             id: self.id.clone(),
             status,
-            target_url: TARGET_URL.to_string(),
+            target_url: self.config.target_url.clone(),
             total: self.total,
             completed,
             succeeded,
@@ -504,10 +510,12 @@ pub fn validate_and_prepare(
     })?;
 
     let prober = Prober::new(
+        &req.target_url,
         &req.user_agent,
         Duration::from_millis(req.timeout_ms),
         req.insecure_tls,
     )?;
+    req.target_url = prober.target_url().to_string();
 
     Ok((ranges, ports, total, prober, req))
 }

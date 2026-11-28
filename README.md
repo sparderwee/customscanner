@@ -1,11 +1,11 @@
 # CustomScanner
 
-A single-binary Rust batch HTTPS scanner with an embedded Web UI that probes `https://crypto.cloudflare.com/cdn-cgi/trace` while pinning `crypto.cloudflare.com` (TLS SNI + HTTP `Host`) to custom IPv4/IPv6 addresses and custom ports.
+A single-binary Rust batch HTTPS scanner with an embedded Web UI that probes `https://crypto.cloudflare.com/cdn-cgi/trace` (or any custom `https://` target URL) while pinning TLS SNI and HTTP `Host` to custom IPv4/IPv6 addresses and custom ports.
 
 ## Features
 
-- **Fixed Target, Custom Endpoint Routing**: Requests `https://crypto.cloudflare.com/cdn-cgi/trace` (HTTP/2 & HTTP/1.1 via ALPN) directly over TCP+TLS to any custom `IPv4:port` or `[IPv6]:port` while keeping TLS SNI and HTTP `Host` pinned to `crypto.cloudflare.com`.
-- **Flexible IP Range Parser**: Supports single IPv4/IPv6 addresses, CIDRs (`/24`, `/20`, `/120`, etc.), IP-to-IP ranges, and CIDR-to-CIDR ranges (`-`, `–`, `—`, `~`), such as `103.117.100.0/24–103.117.103.0/24`, with automatic deduplication/merging and lazy O(1)-memory streaming.
+- **Custom `https://` Target URL & Endpoint Routing**: Defaults to `https://crypto.cloudflare.com/cdn-cgi/trace` and supports any custom `https://...` URL (HTTP/2 & HTTP/1.1 via ALPN), connecting directly over TCP+TLS to any custom `IPv4:port` or `[IPv6]:port` while deriving TLS SNI and HTTP `Host` from the target URL.
+- **Flexible IP Range Parser**: Supports single IPv4/IPv6 addresses, CIDRs (`/24`, `/20`, `/120`, etc.), IP-to-IP ranges, and CIDR-to-CIDR ranges (`-`, `–`, `—`, `~`), such as `103.117.100.0/24–103.117.103.0/24`, with automatic deduplication/merging, automatic target count calculation, and lazy O(1)-memory streaming.
 - **Custom Ports, Concurrency & User-Agent**: Supports comma/space/range port lists, configurable worker concurrency (`1..=5000`), per-request timeout, custom `User-Agent`, and optional TLS certificate verification bypass.
 - **Structured Trace Output**: Extracts the exact six `/cdn-cgi/trace` fields for every matched `ip:port`:
   ```json
@@ -35,6 +35,7 @@ Open `http://127.0.0.1:8080` in your browser.
 
 ```bash
 ./customscanner scan \
+  --url "https://crypto.cloudflare.com/cdn-cgi/trace" \
   --ips "45.88.194.0/24, 103.117.100.0/24–103.117.103.0/24" \
   --ports "443, 8443, 2086, 8080" \
   --concurrency 128 \
@@ -48,8 +49,8 @@ Open `http://127.0.0.1:8080` in your browser.
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/` | Embedded Web UI |
-| `GET` | `/api/defaults` | Fixed target URL and default IP ranges/ports |
-| `POST` | `/api/preview` | Validate IP ranges & ports and calculate target counts |
+| `GET` | `/api/defaults` | Default target URL and default IP ranges/ports |
+| `POST` | `/api/preview` | Validate target URL, IP ranges & ports and auto-calculate target counts |
 | `POST` | `/api/probe` | Immediately probe a single `ip` and `port` |
 | `POST` | `/api/scans` | Start a new batch scan |
 | `GET` | `/api/scans` | List recent scans and progress summaries |

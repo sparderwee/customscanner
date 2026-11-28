@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, StatusCode, header};
+use http::{HeaderValue, Method, Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, ProtocolVersion, RootCertStore, SignatureScheme,
+};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -23,6 +25,81 @@ pub const TARGET_URL: &str = "https://crypto.cloudflare.com/cdn-cgi/trace";
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (compatible; CustomScanner/0.1)";
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetUrl {
+    pub url: String,
+    pub host: String,
+    pub host_header: String,
+    pub path_and_query: String,
+    pub require_trace_body: bool,
+}
+
+impl TargetUrl {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let input = if trimmed.is_empty() {
+            TARGET_URL
+        } else {
+            trimmed
+        };
+
+        if !input
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            return Err("target URL must start with https://".into());
+        }
+
+        let uri: Uri = input
+            .parse()
+            .map_err(|e| format!("invalid target URL '{input}': {e}"))?;
+
+        if !uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+        {
+            return Err("target URL must start with https://".into());
+        }
+
+        let authority = uri
+            .authority()
+            .ok_or_else(|| "target URL must include a hostname".to_string())?;
+        if authority.as_str().contains('@') {
+            return Err("target URL must not contain credentials".into());
+        }
+
+        let raw_host = authority.host();
+        if raw_host.is_empty() {
+            return Err("target URL must include a hostname".into());
+        }
+        let sni_host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        ServerName::try_from(sni_host.as_str())
+            .map_err(|e| format!("invalid target hostname '{sni_host}': {e}"))?;
+
+        let host_header = match authority.port_u16() {
+            Some(p) if p != 443 => format!("{raw_host}:{p}"),
+            _ => raw_host.to_string(),
+        };
+        let path_and_query = uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let require_trace_body = uri.path().ends_with("/cdn-cgi/trace");
+        let url = format!("https://{host_header}{path_and_query}");
+
+        Ok(Self {
+            url,
+            host: sni_host,
+            host_header,
+            path_and_query,
+            require_trace_body,
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ProbeSuccess {
@@ -139,13 +216,21 @@ fn build_tls_config(insecure_tls: bool) -> Arc<ClientConfig> {
 #[derive(Clone)]
 pub struct Prober {
     tls_connector: TlsConnector,
+    target: TargetUrl,
+    host_header: HeaderValue,
     user_agent: HeaderValue,
     timeout: Duration,
     server_name: ServerName<'static>,
 }
 
 impl Prober {
-    pub fn new(user_agent: &str, timeout: Duration, insecure_tls: bool) -> Result<Self, String> {
+    pub fn new(
+        target_url: &str,
+        user_agent: &str,
+        timeout: Duration,
+        insecure_tls: bool,
+    ) -> Result<Self, String> {
+        let target = TargetUrl::parse(target_url)?;
         let ua_trimmed = user_agent.trim();
         let ua_str = if ua_trimmed.is_empty() {
             DEFAULT_USER_AGENT
@@ -154,17 +239,25 @@ impl Prober {
         };
         let user_agent = HeaderValue::from_str(ua_str)
             .map_err(|e| format!("invalid User-Agent header value: {e}"))?;
-        let server_name = ServerName::try_from(TARGET_HOST)
+        let host_header = HeaderValue::from_str(&target.host_header)
+            .map_err(|e| format!("invalid target Host header: {e}"))?;
+        let server_name = ServerName::try_from(target.host.as_str())
             .map_err(|e| format!("invalid target SNI host: {e}"))?
             .to_owned();
         let tls_connector = TlsConnector::from(build_tls_config(insecure_tls));
 
         Ok(Self {
             tls_connector,
+            target,
+            host_header,
             user_agent,
             timeout,
             server_name,
         })
+    }
+
+    pub fn target_url(&self) -> &str {
+        &self.target.url
     }
 
     pub async fn probe(&self, ip: IpAddr, port: u16) -> Result<ProbeSuccess, ProbeError> {
@@ -198,9 +291,10 @@ impl Prober {
             .map_err(|e| ProbeError::new(ProbeErrorKind::Tls, e.to_string()))?;
 
         let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        let tls_version = format_tls_version(tls_stream.get_ref().1.protocol_version());
         let io = TokioIo::new(tls_stream);
 
-        let (status, body_text) = if is_h2 {
+        let (status, body_bytes) = if is_h2 {
             let (mut sender, conn) =
                 hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
                     .await
@@ -211,7 +305,7 @@ impl Prober {
 
             let req = Request::builder()
                 .method(Method::GET)
-                .uri(TARGET_URL)
+                .uri(&self.target.url)
                 .header(header::USER_AGENT, self.user_agent.clone())
                 .header(header::ACCEPT, "*/*")
                 .body(Empty::<Bytes>::new())
@@ -222,8 +316,13 @@ impl Prober {
                 .await
                 .map_err(|e| ProbeError::new(ProbeErrorKind::Http, e.to_string()))?;
             let status = resp.status();
-            let text = read_body_limited(resp.into_body(), MAX_BODY_BYTES).await?;
-            (status, text)
+            let body = read_body_limited(
+                resp.into_body(),
+                MAX_BODY_BYTES,
+                self.target.require_trace_body,
+            )
+            .await?;
+            (status, body)
         } else {
             let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
@@ -234,8 +333,8 @@ impl Prober {
 
             let req = Request::builder()
                 .method(Method::GET)
-                .uri(TARGET_PATH)
-                .header(header::HOST, TARGET_HOST)
+                .uri(&self.target.path_and_query)
+                .header(header::HOST, self.host_header.clone())
                 .header(header::USER_AGENT, self.user_agent.clone())
                 .header(header::ACCEPT, "*/*")
                 .header(header::CONNECTION, "close")
@@ -247,8 +346,13 @@ impl Prober {
                 .await
                 .map_err(|e| ProbeError::new(ProbeErrorKind::Http, e.to_string()))?;
             let status = resp.status();
-            let text = read_body_limited(resp.into_body(), MAX_BODY_BYTES).await?;
-            (status, text)
+            let body = read_body_limited(
+                resp.into_body(),
+                MAX_BODY_BYTES,
+                self.target.require_trace_body,
+            )
+            .await?;
+            (status, body)
         };
 
         if status != StatusCode::OK {
@@ -258,32 +362,61 @@ impl Prober {
             ));
         }
 
-        let trace = TraceFields::parse(&body_text)
-            .map_err(|msg| ProbeError::new(ProbeErrorKind::InvalidTrace, msg))?;
+        let trace = if self.target.require_trace_body {
+            let body_text = String::from_utf8(body_bytes).map_err(|e| {
+                ProbeError::new(ProbeErrorKind::InvalidTrace, format!("non-UTF8 body: {e}"))
+            })?;
+            TraceFields::parse(&body_text)
+                .map_err(|msg| ProbeError::new(ProbeErrorKind::InvalidTrace, msg))?
+        } else {
+            let body_text = String::from_utf8_lossy(&body_bytes);
+            TraceFields::parse(&body_text).unwrap_or_else(|_| TraceFields {
+                ip: ip.to_string(),
+                colo: "-".to_string(),
+                http: if is_h2 { "http/2" } else { "http/1.1" }.to_string(),
+                tls: tls_version,
+                sni: "plaintext".to_string(),
+                visit_scheme: "https".to_string(),
+            })
+        };
 
         Ok((status.as_u16(), trace))
+    }
+}
+
+fn format_tls_version(ver: Option<ProtocolVersion>) -> String {
+    match ver {
+        Some(ProtocolVersion::TLSv1_3) => "TLSv1.3".to_string(),
+        Some(ProtocolVersion::TLSv1_2) => "TLSv1.2".to_string(),
+        Some(other) => format!("{other:?}"),
+        None => "unknown".to_string(),
     }
 }
 
 async fn read_body_limited(
     mut body: hyper::body::Incoming,
     max_bytes: usize,
-) -> Result<String, ProbeError> {
+    strict_limit: bool,
+) -> Result<Vec<u8>, ProbeError> {
     let mut buf = Vec::with_capacity(512);
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|e| ProbeError::new(ProbeErrorKind::Http, e.to_string()))?;
         if let Some(data) = frame.data_ref() {
             if buf.len().saturating_add(data.len()) > max_bytes {
-                return Err(ProbeError::new(
-                    ProbeErrorKind::InvalidTrace,
-                    "response body exceeded 64 KiB limit",
-                ));
+                if strict_limit {
+                    return Err(ProbeError::new(
+                        ProbeErrorKind::InvalidTrace,
+                        "response body exceeded 64 KiB limit",
+                    ));
+                }
+                let remaining = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&data[..remaining]);
+                break;
             }
             buf.extend_from_slice(data);
         }
     }
-    String::from_utf8(buf)
-        .map_err(|e| ProbeError::new(ProbeErrorKind::InvalidTrace, format!("non-UTF8 body: {e}")))
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -292,8 +425,36 @@ mod tests {
 
     #[test]
     fn constructs_strict_and_insecure_probers() {
-        assert!(Prober::new("CustomAgent/2.0", Duration::from_secs(2), false).is_ok());
-        assert!(Prober::new("", Duration::from_secs(2), true).is_ok());
-        assert!(Prober::new("bad\r\nheader", Duration::from_secs(2), false).is_err());
+        assert!(Prober::new(TARGET_URL, "CustomAgent/2.0", Duration::from_secs(2), false).is_ok());
+        assert!(Prober::new("", "", Duration::from_secs(2), true).is_ok());
+        assert!(Prober::new(TARGET_URL, "bad\r\nheader", Duration::from_secs(2), false).is_err());
+    }
+
+    #[test]
+    fn validates_custom_https_target_urls() {
+        let default = TargetUrl::parse("").unwrap();
+        assert_eq!(default.url, TARGET_URL);
+        assert_eq!(default.host, "crypto.cloudflare.com");
+        assert!(default.require_trace_body);
+
+        let custom_trace = TargetUrl::parse("https://www.cloudflare.com/cdn-cgi/trace").unwrap();
+        assert_eq!(custom_trace.host, "www.cloudflare.com");
+        assert_eq!(custom_trace.host_header, "www.cloudflare.com");
+        assert_eq!(custom_trace.path_and_query, "/cdn-cgi/trace");
+        assert!(custom_trace.require_trace_body);
+
+        let custom_path = TargetUrl::parse("https://example.com/health?v=1").unwrap();
+        assert_eq!(custom_path.url, "https://example.com/health?v=1");
+        assert_eq!(custom_path.host, "example.com");
+        assert_eq!(custom_path.path_and_query, "/health?v=1");
+        assert!(!custom_path.require_trace_body);
+
+        let root_only = TargetUrl::parse("https://example.com").unwrap();
+        assert_eq!(root_only.url, "https://example.com/");
+        assert_eq!(root_only.path_and_query, "/");
+
+        assert!(TargetUrl::parse("http://crypto.cloudflare.com/cdn-cgi/trace").is_err());
+        assert!(TargetUrl::parse("crypto.cloudflare.com/cdn-cgi/trace").is_err());
+        assert!(TargetUrl::parse("https://").is_err());
     }
 }
