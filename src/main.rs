@@ -8,8 +8,8 @@ use tracing_subscriber::EnvFilter;
 use customscanner::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS};
 use customscanner::probe::{DEFAULT_USER_AGENT, TARGET_URL};
 use customscanner::scanner::{
-    DEFAULT_CONCURRENCY, DEFAULT_MAX_TARGETS, DEFAULT_TIMEOUT_MS, ScanManager, ScanRequest,
-    ScanStatus, format_results_csv, format_results_txt,
+    DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_MS, ScanManager, ScanRequest, ScanStatus,
+    format_results_csv, format_results_txt,
 };
 use customscanner::web::build_router;
 
@@ -62,10 +62,6 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         insecure_tls: bool,
 
-        /// Maximum target (ip, port) pairs permitted
-        #[arg(long, default_value_t = DEFAULT_MAX_TARGETS)]
-        max_targets: u64,
-
         /// Output format
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
@@ -104,7 +100,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout_ms,
             user_agent,
             insecure_tls,
-            max_targets,
             format,
         }) => {
             run_cli_scan(
@@ -115,7 +110,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     timeout_ms,
                     user_agent,
                     insecure_tls,
-                    max_targets,
                     record_failures: false,
                 },
                 format,

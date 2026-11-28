@@ -183,8 +183,7 @@ async fn web_ui_and_api_end_to_end() {
     // Preview default ranges + ports from user specification
     let preview_body = serde_json::json!({
         "ip_ranges": DEFAULT_IP_RANGES,
-        "ports": DEFAULT_PORTS,
-        "max_targets": 2000000
+        "ports": DEFAULT_PORTS
     })
     .to_string();
     let (status, body) = http_request(addr, Method::POST, "/api/preview", Some(preview_body)).await;
@@ -203,7 +202,6 @@ async fn web_ui_and_api_end_to_end() {
         timeout_ms: 3000,
         user_agent: "BatchAgent/1.0".into(),
         insecure_tls: true,
-        max_targets: 100,
         record_failures: true,
     };
     let (status, created_body) = http_request(

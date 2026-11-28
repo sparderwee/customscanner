@@ -302,9 +302,9 @@ select:focus {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.field-grid-3 {
+.field-grid-2 {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -907,7 +907,7 @@ select:focus {
   .filter-toolbar {
     grid-template-columns: minmax(0, 1fr);
   }
-  .field-grid-3 {
+  .field-grid-2 {
     grid-template-columns: minmax(0, 1fr);
   }
 }

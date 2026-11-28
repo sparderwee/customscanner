@@ -41,7 +41,6 @@
     previewMessage: document.getElementById("previewMessage"),
     concurrency: document.getElementById("concurrency"),
     timeoutMs: document.getElementById("timeoutMs"),
-    maxTargets: document.getElementById("maxTargets"),
     userAgent: document.getElementById("userAgent"),
     insecureTls: document.getElementById("insecureTls"),
     recordFailures: document.getElementById("recordFailures"),
@@ -184,7 +183,6 @@
         body: JSON.stringify({
           ip_ranges: ipRanges,
           ports,
-          max_targets: Number(el.maxTargets.value) || 0,
         }),
       });
       el.prevV4.textContent = fmtNum(data.ipv4_count);
@@ -624,7 +622,6 @@
 
     el.ipRanges.addEventListener("input", schedulePreview);
     el.portsInput.addEventListener("input", schedulePreview);
-    el.maxTargets.addEventListener("input", schedulePreview);
 
     document.querySelectorAll(".ua-presets .link-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -645,7 +642,6 @@
           timeout_ms: Number(el.timeoutMs.value) || 3000,
           user_agent: el.userAgent.value.trim(),
           insecure_tls: el.insecureTls.checked,
-          max_targets: Number(el.maxTargets.value) || 2000000,
           record_failures: el.recordFailures.checked,
         };
         const created = await apiJson("/api/scans", {
@@ -836,7 +832,6 @@
       el.portsInput.value = defaults.default_ports;
       el.concurrency.value = defaults.default_concurrency;
       el.timeoutMs.value = defaults.default_timeout_ms;
-      el.maxTargets.value = defaults.default_max_targets;
       el.userAgent.value = defaults.default_user_agent;
       await runPreview();
 

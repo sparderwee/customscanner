@@ -16,9 +16,9 @@ use tokio::sync::broadcast;
 use crate::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS, IpRangeSet, format_endpoint, parse_ports};
 use crate::probe::{DEFAULT_USER_AGENT, Prober, TARGET_HOST, TARGET_URL};
 use crate::scanner::{
-    DEFAULT_CONCURRENCY, DEFAULT_MAX_TARGETS, DEFAULT_TIMEOUT_MS, HARD_MAX_TARGETS,
-    MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, ScanEvent, ScanJob, ScanManager, ScanRequest,
-    ScanResult, ScanStatus, format_results_csv, format_results_txt,
+    DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_MS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    ScanEvent, ScanJob, ScanManager, ScanRequest, ScanResult, ScanStatus, format_results_csv,
+    format_results_txt,
 };
 use crate::trace::TraceFields;
 
@@ -84,8 +84,6 @@ struct DefaultsResponse {
     default_timeout_ms: u64,
     min_timeout_ms: u64,
     max_timeout_ms: u64,
-    default_max_targets: u64,
-    hard_max_targets: u64,
 }
 
 async fn get_defaults() -> Json<DefaultsResponse> {
@@ -100,8 +98,6 @@ async fn get_defaults() -> Json<DefaultsResponse> {
         default_timeout_ms: DEFAULT_TIMEOUT_MS,
         min_timeout_ms: MIN_TIMEOUT_MS,
         max_timeout_ms: MAX_TIMEOUT_MS,
-        default_max_targets: DEFAULT_MAX_TARGETS,
-        hard_max_targets: HARD_MAX_TARGETS,
     })
 }
 
@@ -109,8 +105,6 @@ async fn get_defaults() -> Json<DefaultsResponse> {
 struct PreviewRequest {
     ip_ranges: String,
     ports: String,
-    #[serde(default)]
-    max_targets: u64,
 }
 
 #[derive(Serialize)]
@@ -121,19 +115,11 @@ struct PreviewResponse {
     total_ips: String,
     port_count: usize,
     total_targets: String,
-    exceeds_limit: bool,
-    limit: u64,
     sample_endpoints: Vec<String>,
     error: Option<String>,
 }
 
 async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewResponse> {
-    let limit = if req.max_targets == 0 {
-        DEFAULT_MAX_TARGETS
-    } else {
-        req.max_targets.min(HARD_MAX_TARGETS)
-    };
-
     let ranges = match IpRangeSet::parse(&req.ip_ranges) {
         Ok(r) => r,
         Err(e) => {
@@ -144,8 +130,6 @@ async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewRespons
                 total_ips: "0".into(),
                 port_count: 0,
                 total_targets: "0".into(),
-                exceeds_limit: false,
-                limit,
                 sample_endpoints: Vec::new(),
                 error: Some(e.to_string()),
             });
@@ -162,8 +146,6 @@ async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewRespons
                 total_ips: ranges.total_ips().to_string(),
                 port_count: 0,
                 total_targets: "0".into(),
-                exceeds_limit: false,
-                limit,
                 sample_endpoints: Vec::new(),
                 error: Some(e.to_string()),
             });
@@ -171,7 +153,7 @@ async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewRespons
     };
 
     let total_targets = ranges.total_ips().saturating_mul(ports.len() as u128);
-    let exceeds_limit = total_targets > u128::from(limit);
+    let overflows = u64::try_from(total_targets).is_err();
     let first_port = ports[0];
     let sample_endpoints = ranges
         .sample_ips(5)
@@ -180,18 +162,16 @@ async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewRespons
         .collect();
 
     Json(PreviewResponse {
-        ok: !exceeds_limit,
+        ok: !overflows,
         ipv4_count: ranges.ipv4_count().to_string(),
         ipv6_count: ranges.ipv6_count().to_string(),
         total_ips: ranges.total_ips().to_string(),
         port_count: ports.len(),
         total_targets: total_targets.to_string(),
-        exceeds_limit,
-        limit,
         sample_endpoints,
-        error: if exceeds_limit {
+        error: if overflows {
             Some(format!(
-                "total targets ({total_targets}) exceed max_targets ({limit})"
+                "total targets ({total_targets}) exceed 64-bit counter capacity; narrow IP ranges"
             ))
         } else {
             None

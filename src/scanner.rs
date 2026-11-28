@@ -18,8 +18,6 @@ pub const MAX_CONCURRENCY: usize = 5000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 3000;
 pub const MIN_TIMEOUT_MS: u64 = 100;
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
-pub const DEFAULT_MAX_TARGETS: u64 = 2_000_000;
-pub const HARD_MAX_TARGETS: u64 = 10_000_000;
 const MAX_STORED_SCANS: usize = 20;
 const MAX_RECENT_FAILURES: usize = 200;
 const DEFAULT_RECENT_FAILURES: usize = 40;
@@ -36,8 +34,6 @@ pub struct ScanRequest {
     pub user_agent: String,
     #[serde(default)]
     pub insecure_tls: bool,
-    #[serde(default = "default_max_targets")]
-    pub max_targets: u64,
     #[serde(default)]
     pub record_failures: bool,
 }
@@ -52,10 +48,6 @@ fn default_timeout_ms() -> u64 {
 
 fn default_user_agent() -> String {
     DEFAULT_USER_AGENT.to_string()
-}
-
-fn default_max_targets() -> u64 {
-    DEFAULT_MAX_TARGETS
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -330,9 +322,10 @@ impl ScanManager {
             }
         }
 
-        let cursor = Arc::new(Mutex::new(TargetCursor::new(ranges, ports, Some(total))));
+        let cursor = Arc::new(Mutex::new(TargetCursor::new(ranges, ports, None)));
         let prober = Arc::new(prober);
-        let worker_count = normalized_req.concurrency.clamp(1, total as usize);
+        let max_workers = usize::try_from(total).unwrap_or(usize::MAX).max(1);
+        let worker_count = normalized_req.concurrency.clamp(1, max_workers);
         let max_fail_buf = if normalized_req.record_failures {
             MAX_RECENT_FAILURES
         } else {
@@ -499,11 +492,6 @@ pub fn validate_and_prepare(
     if req.user_agent.trim().is_empty() {
         req.user_agent = DEFAULT_USER_AGENT.to_string();
     }
-    if req.max_targets == 0 {
-        req.max_targets = DEFAULT_MAX_TARGETS;
-    } else if req.max_targets > HARD_MAX_TARGETS {
-        req.max_targets = HARD_MAX_TARGETS;
-    }
 
     let ranges = IpRangeSet::parse(&req.ip_ranges).map_err(|e| e.to_string())?;
     let ports = parse_ports(&req.ports).map_err(|e| e.to_string())?;
@@ -511,12 +499,9 @@ pub fn validate_and_prepare(
     if raw_total == 0 {
         return Err("target set is empty".into());
     }
-    if raw_total > u128::from(req.max_targets) {
-        return Err(format!(
-            "target count ({raw_total}) exceeds max_targets limit ({}); narrow IP ranges/ports or raise max_targets (up to {HARD_MAX_TARGETS})",
-            req.max_targets
-        ));
-    }
+    let total = u64::try_from(raw_total).map_err(|_| {
+        format!("target count ({raw_total}) exceeds 64-bit counter capacity; narrow IP ranges")
+    })?;
 
     let prober = Prober::new(
         &req.user_agent,
@@ -524,7 +509,7 @@ pub fn validate_and_prepare(
         req.insecure_tls,
     )?;
 
-    Ok((ranges, ports, raw_total as u64, prober, req))
+    Ok((ranges, ports, total, prober, req))
 }
 
 pub fn format_results_csv(results: &[ScanResult]) -> String {
