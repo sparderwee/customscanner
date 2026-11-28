@@ -1,0 +1,567 @@
+use std::convert::Infallible;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::ip_range::{
+    DEFAULT_IP_RANGES, DEFAULT_PORTS, IpRangeSet, format_endpoint, parse_ports,
+};
+use crate::probe::{DEFAULT_USER_AGENT, Prober, TARGET_HOST, TARGET_URL};
+use crate::scanner::{
+    DEFAULT_CONCURRENCY, DEFAULT_MAX_TARGETS, DEFAULT_TIMEOUT_MS, HARD_MAX_TARGETS,
+    MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, ScanEvent, ScanJob, ScanManager, ScanRequest,
+    ScanResult, ScanStatus, format_results_csv, format_results_txt,
+};
+use crate::trace::TraceFields;
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const APP_JS: &str = include_str!("../web/app.js");
+
+#[derive(Clone)]
+pub struct AppState {
+    pub manager: ScanManager,
+}
+
+pub fn build_router(manager: ScanManager) -> Router {
+    let state = AppState { manager };
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/assets/style.css", get(serve_css))
+        .route("/assets/app.js", get(serve_js))
+        .route("/api/defaults", get(get_defaults))
+        .route("/api/preview", post(preview_targets))
+        .route("/api/probe", post(single_probe))
+        .route("/api/scans", get(list_scans).post(create_scan))
+        .route("/api/scans/{id}", get(get_scan).delete(delete_scan))
+        .route("/api/scans/{id}/results", get(get_scan_results))
+        .route("/api/scans/{id}/events", get(scan_events))
+        .route("/api/scans/{id}/cancel", post(cancel_scan))
+        .with_state(state)
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn serve_css() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/css; charset=utf-8"),
+        )],
+        STYLE_CSS,
+    )
+}
+
+async fn serve_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        )],
+        APP_JS,
+    )
+}
+
+#[derive(Serialize)]
+struct DefaultsResponse {
+    target_url: &'static str,
+    target_host: &'static str,
+    default_ip_ranges: &'static str,
+    default_ports: &'static str,
+    default_user_agent: &'static str,
+    default_concurrency: usize,
+    max_concurrency: usize,
+    default_timeout_ms: u64,
+    min_timeout_ms: u64,
+    max_timeout_ms: u64,
+    default_max_targets: u64,
+    hard_max_targets: u64,
+}
+
+async fn get_defaults() -> Json<DefaultsResponse> {
+    Json(DefaultsResponse {
+        target_url: TARGET_URL,
+        target_host: TARGET_HOST,
+        default_ip_ranges: DEFAULT_IP_RANGES,
+        default_ports: DEFAULT_PORTS,
+        default_user_agent: DEFAULT_USER_AGENT,
+        default_concurrency: DEFAULT_CONCURRENCY,
+        max_concurrency: MAX_CONCURRENCY,
+        default_timeout_ms: DEFAULT_TIMEOUT_MS,
+        min_timeout_ms: MIN_TIMEOUT_MS,
+        max_timeout_ms: MAX_TIMEOUT_MS,
+        default_max_targets: DEFAULT_MAX_TARGETS,
+        hard_max_targets: HARD_MAX_TARGETS,
+    })
+}
+
+#[derive(Deserialize)]
+struct PreviewRequest {
+    ip_ranges: String,
+    ports: String,
+    #[serde(default)]
+    max_targets: u64,
+}
+
+#[derive(Serialize)]
+struct PreviewResponse {
+    ok: bool,
+    ipv4_count: String,
+    ipv6_count: String,
+    total_ips: String,
+    port_count: usize,
+    total_targets: String,
+    exceeds_limit: bool,
+    limit: u64,
+    sample_endpoints: Vec<String>,
+    error: Option<String>,
+}
+
+async fn preview_targets(Json(req): Json<PreviewRequest>) -> Json<PreviewResponse> {
+    let limit = if req.max_targets == 0 {
+        DEFAULT_MAX_TARGETS
+    } else {
+        req.max_targets.min(HARD_MAX_TARGETS)
+    };
+
+    let ranges = match IpRangeSet::parse(&req.ip_ranges) {
+        Ok(r) => r,
+        Err(e) => {
+            return Json(PreviewResponse {
+                ok: false,
+                ipv4_count: "0".into(),
+                ipv6_count: "0".into(),
+                total_ips: "0".into(),
+                port_count: 0,
+                total_targets: "0".into(),
+                exceeds_limit: false,
+                limit,
+                sample_endpoints: Vec::new(),
+                error: Some(e.to_string()),
+            });
+        }
+    };
+
+    let ports = match parse_ports(&req.ports) {
+        Ok(p) => p,
+        Err(e) => {
+            return Json(PreviewResponse {
+                ok: false,
+                ipv4_count: ranges.ipv4_count().to_string(),
+                ipv6_count: ranges.ipv6_count().to_string(),
+                total_ips: ranges.total_ips().to_string(),
+                port_count: 0,
+                total_targets: "0".into(),
+                exceeds_limit: false,
+                limit,
+                sample_endpoints: Vec::new(),
+                error: Some(e.to_string()),
+            });
+        }
+    };
+
+    let total_targets = ranges.total_ips().saturating_mul(ports.len() as u128);
+    let exceeds_limit = total_targets > u128::from(limit);
+    let first_port = ports[0];
+    let sample_endpoints = ranges
+        .sample_ips(5)
+        .into_iter()
+        .map(|ip| format_endpoint(ip, first_port))
+        .collect();
+
+    Json(PreviewResponse {
+        ok: !exceeds_limit,
+        ipv4_count: ranges.ipv4_count().to_string(),
+        ipv6_count: ranges.ipv6_count().to_string(),
+        total_ips: ranges.total_ips().to_string(),
+        port_count: ports.len(),
+        total_targets: total_targets.to_string(),
+        exceeds_limit,
+        limit,
+        sample_endpoints,
+        error: if exceeds_limit {
+            Some(format!(
+                "total targets ({total_targets}) exceed max_targets ({limit})"
+            ))
+        } else {
+            None
+        },
+    })
+}
+
+#[derive(Deserialize)]
+struct SingleProbeRequest {
+    ip: String,
+    port: u16,
+    #[serde(default)]
+    user_agent: String,
+    #[serde(default)]
+    timeout_ms: u64,
+    #[serde(default)]
+    insecure_tls: bool,
+}
+
+#[derive(Serialize)]
+struct SingleProbeResponse {
+    ok: bool,
+    target_ip: String,
+    port: u16,
+    endpoint: String,
+    latency_ms: Option<u64>,
+    status_code: Option<u16>,
+    trace: Option<TraceFields>,
+    error: Option<String>,
+}
+
+async fn single_probe(Json(req): Json<SingleProbeRequest>) -> Response {
+    let cleaned = req
+        .ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let ip: IpAddr = match cleaned.parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid IP address '{}'", req.ip) })),
+            )
+                .into_response();
+        }
+    };
+    if req.port == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "port must be between 1 and 65535" })),
+        )
+            .into_response();
+    }
+    let timeout_ms = if req.timeout_ms == 0 {
+        DEFAULT_TIMEOUT_MS
+    } else {
+        req.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+    };
+    let prober = match Prober::new(
+        &req.user_agent,
+        Duration::from_millis(timeout_ms),
+        req.insecure_tls,
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    let endpoint = format_endpoint(ip, req.port);
+    match prober.probe(ip, req.port).await {
+        Ok(success) => Json(SingleProbeResponse {
+            ok: true,
+            target_ip: ip.to_string(),
+            port: req.port,
+            endpoint,
+            latency_ms: Some(success.latency_ms),
+            status_code: Some(success.status_code),
+            trace: Some(success.trace),
+            error: None,
+        })
+        .into_response(),
+        Err(err) => Json(SingleProbeResponse {
+            ok: false,
+            target_ip: ip.to_string(),
+            port: req.port,
+            endpoint,
+            latency_ms: None,
+            status_code: None,
+            trace: None,
+            error: Some(err.to_string()),
+        })
+        .into_response(),
+    }
+}
+
+async fn list_scans(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let scans = state.manager.list_progress().await;
+    Json(serde_json::json!({ "scans": scans }))
+}
+
+async fn create_scan(State(state): State<AppState>, Json(req): Json<ScanRequest>) -> Response {
+    match state.manager.start_scan(req).await {
+        Ok(job) => {
+            let detail = job.detail().await;
+            (StatusCode::CREATED, Json(detail)).into_response()
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_scan(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.get(&id).await {
+        Some(job) => Json(job.detail().await).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("scan '{id}' not found") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn cancel_scan(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.get(&id).await {
+        Some(job) => {
+            job.cancel();
+            let progress = job.progress().await;
+            Json(serde_json::json!({ "ok": true, "progress": progress })).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("scan '{id}' not found") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_scan(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.delete(&id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("scan '{id}' not found") })),
+        )
+            .into_response(),
+        Err(msg) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ResultsQuery {
+    format: Option<String>,
+    colo: Option<String>,
+    port: Option<u16>,
+    q: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn get_scan_results(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ResultsQuery>,
+) -> Response {
+    let Some(job) = state.manager.get(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("scan '{id}' not found") })),
+        )
+            .into_response();
+    };
+
+    let all_results = job.results().await;
+    let filtered = filter_results(all_results, &query);
+    let total_matched = filtered.len();
+
+    let fmt = query
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+
+    match fmt.as_str() {
+        "csv" => {
+            let body = format_results_csv(&filtered);
+            let filename = format!("attachment; filename=\"customscanner-{id}.csv\"");
+            let mut resp = body.into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&filename) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+            }
+            resp
+        }
+        "txt" => {
+            let body = format_results_txt(&filtered);
+            let filename = format!("attachment; filename=\"customscanner-{id}.txt\"");
+            let mut resp = body.into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&filename) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+            }
+            resp
+        }
+        _ => {
+            let offset = query.offset.unwrap_or(0);
+            let paged: Vec<ScanResult> = if let Some(limit) = query.limit {
+                filtered.into_iter().skip(offset).take(limit).collect()
+            } else {
+                filtered.into_iter().skip(offset).collect()
+            };
+            Json(serde_json::json!({
+                "id": id,
+                "total": total_matched,
+                "results": paged,
+            }))
+            .into_response()
+        }
+    }
+}
+
+fn filter_results(results: Vec<ScanResult>, query: &ResultsQuery) -> Vec<ScanResult> {
+    let colo_filter = query
+        .colo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let text_filter = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    results
+        .into_iter()
+        .filter(|r| {
+            if let Some(port) = query.port
+                && r.port != port
+            {
+                return false;
+            }
+            if let Some(ref colo) = colo_filter
+                && r.trace.colo.to_ascii_uppercase() != *colo
+            {
+                return false;
+            }
+            if let Some(ref needle) = text_filter {
+                let hay = format!(
+                    "{} {} {} {} {} {} {}",
+                    r.endpoint,
+                    r.trace.ip,
+                    r.trace.colo,
+                    r.trace.http,
+                    r.trace.tls,
+                    r.trace.sni,
+                    r.trace.visit_scheme
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(needle) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+enum SseState {
+    Initial(Arc<ScanJob>, broadcast::Receiver<ScanEvent>),
+    Streaming(Arc<ScanJob>, broadcast::Receiver<ScanEvent>),
+    Done,
+}
+
+async fn scan_events(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(job) = state.manager.get(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("scan '{id}' not found") })),
+        )
+            .into_response();
+    };
+
+    // Subscribe before taking snapshot so no events are missed between snapshot and stream.
+    let rx = job.subscribe();
+    let stream = build_sse_stream(job, rx);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+fn build_sse_stream(
+    job: Arc<ScanJob>,
+    rx: broadcast::Receiver<ScanEvent>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    stream::unfold(SseState::Initial(job, rx), |state| async move {
+        match state {
+            SseState::Initial(job, rx) => {
+                let progress = job.progress().await;
+                let results = job.results().await;
+                let finished = progress.status != ScanStatus::Running;
+                let event = encode_sse_event(&ScanEvent::Snapshot { progress, results });
+                let next = if finished {
+                    SseState::Done
+                } else {
+                    SseState::Streaming(job, rx)
+                };
+                Some((Ok(event), next))
+            }
+            SseState::Streaming(job, mut rx) => loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let is_done = matches!(ev, ScanEvent::Done(_));
+                        let sse = encode_sse_event(&ev);
+                        let next = if is_done {
+                            SseState::Done
+                        } else {
+                            SseState::Streaming(job, rx)
+                        };
+                        return Some((Ok(sse), next));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Resync client with a fresh full snapshot so hits are never lost.
+                        let progress = job.progress().await;
+                        let results = job.results().await;
+                        let finished = progress.status != ScanStatus::Running;
+                        let sse = encode_sse_event(&ScanEvent::Snapshot { progress, results });
+                        let next = if finished {
+                            SseState::Done
+                        } else {
+                            SseState::Streaming(job, rx)
+                        };
+                        return Some((Ok(sse), next));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            },
+            SseState::Done => None,
+        }
+    })
+}
+
+fn encode_sse_event(ev: &ScanEvent) -> Event {
+    let name = match ev {
+        ScanEvent::Snapshot { .. } => "snapshot",
+        ScanEvent::Progress(_) => "progress",
+        ScanEvent::Hit(_) => "hit",
+        ScanEvent::Done(_) => "done",
+    };
+    let payload = serde_json::to_string(ev).unwrap_or_else(|_| "{}".into());
+    Event::default().event(name).data(payload)
+}
