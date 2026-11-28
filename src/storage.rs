@@ -302,12 +302,8 @@ impl Storage {
         if let Some(parent) = config_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create config dir '{}': {e}",
-                    parent.display()
-                )
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create config dir '{}': {e}", parent.display()))?;
         }
 
         Ok(Self {
@@ -473,9 +469,7 @@ fn load_results_ndjson(path: &Path) -> Vec<ScanResult> {
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     let tmp_name = format!(
         ".{}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("state")
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("state")
     );
     let tmp_path = path.with_file_name(tmp_name);
     {

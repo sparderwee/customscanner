@@ -841,11 +841,8 @@ impl ScanManager {
                         match res {
                             Ok(success) => {
                                 let endpoint = format_endpoint(ip, port);
-                                let is_new_hit = w_job
-                                    .seen_endpoints
-                                    .write()
-                                    .await
-                                    .insert(endpoint.clone());
+                                let is_new_hit =
+                                    w_job.seen_endpoints.write().await.insert(endpoint.clone());
                                 if is_new_hit {
                                     w_job.succeeded.fetch_add(1, Ordering::Relaxed);
                                     let hit = ScanResult {

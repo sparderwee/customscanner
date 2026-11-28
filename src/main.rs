@@ -177,7 +177,11 @@ async fn run_server(
     if interrupted_count > 0 {
         if auto_resume {
             let resumed = manager.auto_resume_interrupted().await;
-            tracing::info!("Auto-resumed {} interrupted scan(s): {:?}", resumed.len(), resumed);
+            tracing::info!(
+                "Auto-resumed {} interrupted scan(s): {:?}",
+                resumed.len(),
+                resumed
+            );
         } else {
             tracing::info!(
                 "Recovered {interrupted_count} interrupted scan(s) from disk (resume via Web UI or POST /api/scans/{{id}}/resume)"
