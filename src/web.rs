@@ -516,33 +516,31 @@ fn build_sse_stream(
                 };
                 Some((Ok(event), next))
             }
-            SseState::Streaming(job, mut rx) => loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        let is_done = matches!(ev, ScanEvent::Done(_));
-                        let sse = encode_sse_event(&ev);
-                        let next = if is_done {
-                            SseState::Done
-                        } else {
-                            SseState::Streaming(job, rx)
-                        };
-                        return Some((Ok(sse), next));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync client with a fresh full snapshot so hits are never lost.
-                        let progress = job.progress().await;
-                        let results = job.results().await;
-                        let finished = progress.status != ScanStatus::Running;
-                        let sse = encode_sse_event(&ScanEvent::Snapshot { progress, results });
-                        let next = if finished {
-                            SseState::Done
-                        } else {
-                            SseState::Streaming(job, rx)
-                        };
-                        return Some((Ok(sse), next));
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return None,
+            SseState::Streaming(job, mut rx) => match rx.recv().await {
+                Ok(ev) => {
+                    let is_done = matches!(ev, ScanEvent::Done(_));
+                    let sse = encode_sse_event(&ev);
+                    let next = if is_done {
+                        SseState::Done
+                    } else {
+                        SseState::Streaming(job, rx)
+                    };
+                    Some((Ok(sse), next))
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Resync client with a fresh full snapshot so hits are never lost.
+                    let progress = job.progress().await;
+                    let results = job.results().await;
+                    let finished = progress.status != ScanStatus::Running;
+                    let sse = encode_sse_event(&ScanEvent::Snapshot { progress, results });
+                    let next = if finished {
+                        SseState::Done
+                    } else {
+                        SseState::Streaming(job, rx)
+                    };
+                    Some((Ok(sse), next))
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
             },
             SseState::Done => None,
         }
