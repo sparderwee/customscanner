@@ -163,8 +163,7 @@ async fn prober_uses_custom_ip_port_sni_host_and_ua() {
 
 #[tokio::test]
 async fn prober_supports_custom_https_target_urls() {
-    let (mock_port, capture_rx) =
-        spawn_mock_tls_server_for_host("custom.example.test", "ok").await;
+    let (mock_port, capture_rx) = spawn_mock_tls_server_for_host("custom.example.test", "ok").await;
     let prober = Prober::new(
         "https://custom.example.test/health?check=1",
         "CustomUrlAgent/1.0",
