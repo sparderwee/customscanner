@@ -522,3 +522,180 @@ async fn interrupted_scan_recovers_and_resumes_without_duplicates() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+async fn spawn_mock_http_sink(
+    status_line: &'static str,
+    response_body: &'static str,
+) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sink");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(raw);
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    (port, rx)
+}
+
+#[tokio::test]
+async fn telegram_and_paste_delivery_settings_and_push() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("customscanner-notify-{}", uuid::Uuid::new_v4()));
+    let (mock_tls_port, _tls_rx) = spawn_mock_cf_tls_server().await;
+    let (tg_port, mut tg_rx) =
+        spawn_mock_http_sink("200 OK", r#"{"ok":true,"result":{"message_id":42}}"#).await;
+    let (paste_port, mut paste_rx) =
+        spawn_mock_http_sink("201 Created", "https://paste.example.test/raw99\n").await;
+
+    let storage = Storage::new(tmp_dir.clone(), None).unwrap();
+    let manager = ScanManager::with_storage(storage).unwrap();
+    let app = build_router(manager);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Save Telegram & Paste delivery settings via dedicated settings API.
+    let notify_payload = serde_json::json!({
+        "telegram": {
+            "enabled": true,
+            "bot_token": "99999:TESTTOKEN",
+            "chat_id": "-100555666",
+            "message_thread_id": "12",
+            "api_base_url": format!("http://127.0.0.1:{tg_port}"),
+            "auto_send": false,
+            "send_as_file": true,
+            "only_when_hits": true,
+            "format": "txt"
+        },
+        "paste": {
+            "enabled": true,
+            "provider": "custom",
+            "custom_url": format!("http://127.0.0.1:{paste_port}/upload"),
+            "expiry_days": 7,
+            "auto_upload": false,
+            "only_when_hits": true,
+            "format": "txt"
+        }
+    })
+    .to_string();
+
+    let (st, save_body) = http_request(
+        addr,
+        Method::PUT,
+        "/api/settings/notifications",
+        Some(notify_payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save settings failed: {save_body}");
+
+    // Test Telegram & Paste connectivity endpoints.
+    let (st, tg_test_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/settings/notifications/test-telegram",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "test telegram failed: {tg_test_body}");
+    let tg_req = tg_rx.recv().await.expect("receive test telegram request");
+    assert!(tg_req.starts_with("POST /bot99999:TESTTOKEN/sendMessage HTTP/1.1\r\n"));
+    assert!(tg_req.contains("-100555666"));
+
+    let (st, paste_test_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/settings/notifications/test-paste",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "test paste failed: {paste_test_body}");
+    let paste_test_json: serde_json::Value = serde_json::from_str(&paste_test_body).unwrap();
+    assert_eq!(
+        paste_test_json["delivery"]["url"],
+        "https://paste.example.test/raw99"
+    );
+    let _ = paste_rx.recv().await.expect("receive test paste request");
+
+    // Start a scan and verify notification settings are preserved in config.json.
+    let scan_req = ScanRequest {
+        target_url: TARGET_URL.into(),
+        ip_ranges: "127.0.0.1".into(),
+        ports: mock_tls_port.to_string(),
+        concurrency: 2,
+        timeout_ms: 3000,
+        user_agent: "NotifyTestAgent/1.0".into(),
+        insecure_tls: true,
+        record_failures: false,
+    };
+    let (st, created_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/scans",
+        Some(serde_json::to_string(&scan_req).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created: serde_json::Value = serde_json::from_str(&created_body).unwrap();
+    let scan_id = created["progress"]["id"].as_str().unwrap().to_string();
+
+    for _ in 0..40 {
+        let (_, body) =
+            http_request(addr, Method::GET, &format!("/api/scans/{scan_id}"), None).await;
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if detail["progress"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify notification settings were NOT overwritten by start_scan.
+    let (st, get_notify_body) =
+        http_request(addr, Method::GET, "/api/settings/notifications", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let get_notify: serde_json::Value = serde_json::from_str(&get_notify_body).unwrap();
+    assert_eq!(get_notify["notifications"]["telegram"]["enabled"], true);
+    assert_eq!(get_notify["notifications"]["paste"]["enabled"], true);
+
+    // Manually push scan results to both paste and telegram.
+    let push_body = serde_json::json!({ "target": "both", "format": "txt" }).to_string();
+    let (st, push_resp_body) = http_request(
+        addr,
+        Method::POST,
+        &format!("/api/scans/{scan_id}/push"),
+        Some(push_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "push failed: {push_resp_body}");
+    let push_json: serde_json::Value = serde_json::from_str(&push_resp_body).unwrap();
+    assert_eq!(push_json["ok"], true);
+    assert_eq!(push_json["deliveries"].as_array().unwrap().len(), 2);
+
+    let paste_req = paste_rx.recv().await.expect("receive scan paste upload");
+    assert!(paste_req.contains(&format!("127.0.0.1:{mock_tls_port}")));
+
+    let tg_doc_req = tg_rx.recv().await.expect("receive scan telegram document");
+    assert!(tg_doc_req.starts_with("POST /bot99999:TESTTOKEN/sendDocument HTTP/1.1\r\n"));
+    assert!(tg_doc_req.contains("https://paste.example.test/raw99"));
+    assert!(tg_doc_req.contains(&format!("127.0.0.1:{mock_tls_port}")));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

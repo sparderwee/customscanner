@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::ip_range::{IpRangeSet, TargetCursor, format_endpoint, parse_ports};
+use crate::notify::{DeliveryRecord, NotificationSettings, deliver_scan_results};
 use crate::probe::{DEFAULT_USER_AGENT, ProbeErrorKind, Prober, TARGET_URL};
 use crate::storage::{AppConfig, IntervalSet, LoadedScan, ScanCheckpoint, Storage};
 use crate::trace::TraceFields;
@@ -122,6 +123,7 @@ pub struct ScanDetail {
     pub total_ips: String,
     pub port_count: usize,
     pub recent_failures: Vec<FailedProbe>,
+    pub deliveries: Vec<DeliveryRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +135,7 @@ pub enum ScanEvent {
     },
     Progress(ScanProgress),
     Hit(ScanResult),
+    Delivery(DeliveryRecord),
     Done(ScanProgress),
 }
 
@@ -244,6 +247,7 @@ pub struct ScanJob {
     results: RwLock<Vec<ScanResult>>,
     seen_endpoints: RwLock<HashSet<String>>,
     recent_failures: RwLock<VecDeque<FailedProbe>>,
+    deliveries: RwLock<Vec<DeliveryRecord>>,
     cancel: Mutex<CancellationToken>,
     interrupted_flag: AtomicBool,
     finished_notify: Notify,
@@ -288,6 +292,7 @@ impl ScanJob {
             results: RwLock::new(Vec::new()),
             seen_endpoints: RwLock::new(HashSet::new()),
             recent_failures: RwLock::new(VecDeque::new()),
+            deliveries: RwLock::new(Vec::new()),
             cancel: Mutex::new(CancellationToken::new()),
             interrupted_flag: AtomicBool::new(false),
             finished_notify: Notify::new(),
@@ -337,6 +342,7 @@ impl ScanJob {
             results: RwLock::new(loaded.results),
             seen_endpoints: RwLock::new(seen),
             recent_failures: RwLock::new(VecDeque::new()),
+            deliveries: RwLock::new(Vec::new()),
             cancel: Mutex::new(CancellationToken::new()),
             interrupted_flag: AtomicBool::new(false),
             finished_notify: Notify::new(),
@@ -426,13 +432,27 @@ impl ScanJob {
     pub async fn detail(&self) -> ScanDetail {
         let progress = self.progress().await;
         let recent_failures = self.recent_failures.read().await.iter().cloned().collect();
+        let deliveries = self.deliveries.read().await.clone();
         ScanDetail {
             progress,
             config: self.config.clone(),
             total_ips: self.total_ips.clone(),
             port_count: self.port_count,
             recent_failures,
+            deliveries,
         }
+    }
+
+    pub async fn record_delivery(&self, record: DeliveryRecord) {
+        {
+            let mut list = self.deliveries.write().await;
+            list.push(record.clone());
+            if list.len() > 20 {
+                let excess = list.len() - 20;
+                list.drain(..excess);
+            }
+        }
+        let _ = self.events_tx.send(ScanEvent::Delivery(record));
     }
 
     pub async fn checkpoint_snapshot(&self) -> ScanCheckpoint {
@@ -602,13 +622,24 @@ impl ScanManager {
         self.update_config(AppConfig::default()).await
     }
 
+    pub async fn update_notifications(
+        &self,
+        mut notifications: NotificationSettings,
+    ) -> Result<NotificationSettings, String> {
+        notifications.validate_and_normalize()?;
+        let mut cfg = self.config().await;
+        cfg.notifications = notifications;
+        let saved = self.update_config(cfg).await?;
+        Ok(saved.notifications)
+    }
+
     pub async fn start_scan(&self, req: ScanRequest) -> Result<Arc<ScanJob>, String> {
         let (ranges, ports, total, prober, normalized_req) = validate_and_prepare(req)?;
 
-        // Persist the latest scan parameters as the active config automatically.
-        let _ = self
-            .update_config(AppConfig::from_scan_request(&normalized_req))
-            .await;
+        // Persist the latest scan parameters while preserving notification settings.
+        let mut next_cfg = self.config().await;
+        next_cfg.apply_scan_request(&normalized_req);
+        let _ = self.update_config(next_cfg).await;
 
         let id = Uuid::new_v4().to_string()[..8].to_string();
         let job = Arc::new(ScanJob::new_fresh(
@@ -736,6 +767,7 @@ impl ScanManager {
         cancel_token: CancellationToken,
     ) {
         let storage = self.storage.clone();
+        let manager_config = Arc::clone(&self.config);
         if let Some(ref st) = storage {
             let cp = job.checkpoint_snapshot().await;
             let st_clone = Arc::clone(st);
@@ -922,8 +954,45 @@ impl ScanManager {
             }
 
             let final_progress = job.progress().await;
-            let _ = job.events_tx.send(ScanEvent::Done(final_progress));
+            let _ = job.events_tx.send(ScanEvent::Done(final_progress.clone()));
             job.finished_notify.notify_waiters();
+
+            if final_status == ScanStatus::Completed {
+                let notify_cfg = manager_config.read().await.notifications.clone();
+                let results_snapshot = job.results().await;
+                let hit_count = results_snapshot.len();
+                let run_paste = notify_cfg.paste.enabled
+                    && notify_cfg.paste.auto_upload
+                    && (!notify_cfg.paste.only_when_hits || hit_count > 0);
+                let run_telegram = notify_cfg.telegram.enabled
+                    && notify_cfg.telegram.auto_send
+                    && (!notify_cfg.telegram.only_when_hits || hit_count > 0);
+
+                if run_paste || run_telegram {
+                    let delivery_job = Arc::clone(&job);
+                    tokio::spawn(async move {
+                        let records = deliver_scan_results(
+                            &notify_cfg,
+                            &final_progress,
+                            &results_snapshot,
+                            run_paste,
+                            run_telegram,
+                            None,
+                        )
+                        .await;
+                        for rec in records {
+                            let ch = &rec.channel;
+                            let msg = &rec.message;
+                            if rec.ok {
+                                tracing::info!("Auto-delivery ({ch}) succeeded: {msg}");
+                            } else {
+                                tracing::warn!("Auto-delivery ({ch}) failed: {msg}");
+                            }
+                            delivery_job.record_delivery(rec).await;
+                        }
+                    });
+                }
+            }
         });
     }
 

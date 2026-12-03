@@ -9,11 +9,16 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS, IpRangeSet, format_endpoint, parse_ports};
+use crate::notify::{
+    ExportFormat, NotificationSettings, PasteSettings, TelegramSettings, deliver_scan_results,
+    send_test_paste, send_test_telegram,
+};
 use crate::probe::{DEFAULT_USER_AGENT, Prober, TARGET_HOST, TARGET_URL, TargetUrl};
 use crate::scanner::{
     DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_MS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
@@ -23,9 +28,9 @@ use crate::scanner::{
 use crate::storage::AppConfig;
 use crate::trace::TraceFields;
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const STYLE_CSS: &str = include_str!("../web/style.css");
-const APP_JS: &str = include_str!("../web/app.js");
+const INDEX_HTML: &str = include_str!("../web/dist/index.html");
+const STYLE_CSS: &str = include_str!("../web/dist/assets/style.css");
+const APP_JS: &str = include_str!("../web/dist/assets/app.js");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -44,6 +49,20 @@ pub fn build_router(manager: ScanManager) -> Router {
             get(get_config).put(save_config).post(save_config),
         )
         .route("/api/config/reset", post(reset_config))
+        .route(
+            "/api/settings/notifications",
+            get(get_notification_settings)
+                .put(save_notification_settings)
+                .post(save_notification_settings),
+        )
+        .route(
+            "/api/settings/notifications/test-telegram",
+            post(test_telegram_settings),
+        )
+        .route(
+            "/api/settings/notifications/test-paste",
+            post(test_paste_settings),
+        )
         .route("/api/preview", post(preview_targets))
         .route("/api/probe", post(single_probe))
         .route("/api/scans", get(list_scans).post(create_scan))
@@ -52,6 +71,7 @@ pub fn build_router(manager: ScanManager) -> Router {
         .route("/api/scans/{id}/events", get(scan_events))
         .route("/api/scans/{id}/cancel", post(cancel_scan))
         .route("/api/scans/{id}/resume", post(resume_scan))
+        .route("/api/scans/{id}/push", post(push_scan_results))
         .with_state(state)
 }
 
@@ -150,6 +170,180 @@ async fn reset_config(State(state): State<AppState>) -> Response {
             Json(serde_json::json!({ "error": msg })),
         )
             .into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct NotificationSettingsResponse {
+    notifications: NotificationSettings,
+    config_path: Option<String>,
+    persistent: bool,
+}
+
+async fn get_notification_settings(
+    State(state): State<AppState>,
+) -> Json<NotificationSettingsResponse> {
+    let cfg = state.manager.config().await;
+    let config_path = state.manager.storage_paths().map(|(c, _)| c);
+    Json(NotificationSettingsResponse {
+        notifications: cfg.notifications,
+        persistent: config_path.is_some(),
+        config_path,
+    })
+}
+
+async fn save_notification_settings(
+    State(state): State<AppState>,
+    Json(notifications): Json<NotificationSettings>,
+) -> Response {
+    match state.manager.update_notifications(notifications).await {
+        Ok(s) => Json(serde_json::json!({ "ok": true, "notifications": s })).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+fn invalid_json_response(err: serde_json::Error) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "ok": false, "error": format!("invalid JSON: {err}") })),
+    )
+        .into_response()
+}
+
+async fn test_telegram_settings(State(state): State<AppState>, body: Bytes) -> Response {
+    let settings = if body.is_empty() {
+        state.manager.config().await.notifications.telegram
+    } else {
+        match serde_json::from_slice::<TelegramSettings>(&body) {
+            Ok(s) => s,
+            Err(e) => return invalid_json_response(e),
+        }
+    };
+    match send_test_telegram(&settings).await {
+        Ok(d) => Json(serde_json::json!({ "ok": true, "delivery": d })).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn test_paste_settings(State(state): State<AppState>, body: Bytes) -> Response {
+    let settings = if body.is_empty() {
+        state.manager.config().await.notifications.paste
+    } else {
+        match serde_json::from_slice::<PasteSettings>(&body) {
+            Ok(s) => s,
+            Err(e) => return invalid_json_response(e),
+        }
+    };
+    match send_test_paste(&settings).await {
+        Ok(d) => Json(serde_json::json!({ "ok": true, "delivery": d })).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PushTarget {
+    Telegram,
+    Paste,
+    #[default]
+    Both,
+}
+
+#[derive(Deserialize, Default)]
+struct PushScanRequest {
+    #[serde(default)]
+    target: PushTarget,
+    format: Option<ExportFormat>,
+    colo: Option<String>,
+    port: Option<u16>,
+    q: Option<String>,
+}
+
+async fn push_scan_results(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(job) = state.manager.get(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("scan '{id}' not found") })),
+        )
+            .into_response();
+    };
+
+    let req = if body.is_empty() {
+        PushScanRequest::default()
+    } else {
+        match serde_json::from_slice::<PushScanRequest>(&body) {
+            Ok(p) => p,
+            Err(e) => return invalid_json_response(e),
+        }
+    };
+    let include_paste = matches!(req.target, PushTarget::Paste | PushTarget::Both);
+    let include_telegram = matches!(req.target, PushTarget::Telegram | PushTarget::Both);
+
+    let notify_cfg = state.manager.config().await.notifications;
+    let progress = job.progress().await;
+    let query = ResultsQuery {
+        format: None,
+        colo: req.colo,
+        port: req.port,
+        q: req.q,
+        offset: None,
+        limit: None,
+    };
+    let filtered = filter_results(job.results().await, &query);
+
+    let deliveries = deliver_scan_results(
+        &notify_cfg,
+        &progress,
+        &filtered,
+        include_paste,
+        include_telegram,
+        req.format,
+    )
+    .await;
+
+    for rec in &deliveries {
+        job.record_delivery(rec.clone()).await;
+    }
+
+    let any_ok = deliveries.iter().any(|d| d.ok);
+    let all_ok = !deliveries.is_empty() && deliveries.iter().all(|d| d.ok);
+    if any_ok {
+        Json(serde_json::json!({
+            "ok": all_ok,
+            "deliveries": deliveries,
+        }))
+        .into_response()
+    } else {
+        let error = deliveries
+            .iter()
+            .map(|d| format!("{}: {}", d.channel, d.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": if error.is_empty() { "delivery failed".into() } else { error },
+                "deliveries": deliveries,
+            })),
+        )
+            .into_response()
     }
 }
 
@@ -631,6 +825,7 @@ fn encode_sse_event(ev: &ScanEvent) -> Event {
         ScanEvent::Snapshot { .. } => "snapshot",
         ScanEvent::Progress(_) => "progress",
         ScanEvent::Hit(_) => "hit",
+        ScanEvent::Delivery(_) => "delivery",
         ScanEvent::Done(_) => "done",
     };
     let payload = serde_json::to_string(ev).unwrap_or_else(|_| "{}".into());

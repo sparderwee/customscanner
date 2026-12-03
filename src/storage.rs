@@ -7,6 +7,7 @@ use http::HeaderValue;
 use serde::{Deserialize, Serialize};
 
 use crate::ip_range::{DEFAULT_IP_RANGES, DEFAULT_PORTS, IpRangeSet, parse_ports};
+use crate::notify::NotificationSettings;
 use crate::probe::{DEFAULT_USER_AGENT, TARGET_URL, TargetUrl};
 use crate::scanner::{
     DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT_MS, ErrorBreakdown, MAX_CONCURRENCY, MAX_TIMEOUT_MS,
@@ -34,6 +35,8 @@ pub struct AppConfig {
     pub insecure_tls: bool,
     #[serde(default)]
     pub record_failures: bool,
+    #[serde(default)]
+    pub notifications: NotificationSettings,
 }
 
 fn default_target_url() -> String {
@@ -71,6 +74,7 @@ impl Default for AppConfig {
             user_agent: default_user_agent(),
             insecure_tls: false,
             record_failures: false,
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -86,7 +90,19 @@ impl AppConfig {
             user_agent: req.user_agent.clone(),
             insecure_tls: req.insecure_tls,
             record_failures: req.record_failures,
+            notifications: NotificationSettings::default(),
         }
+    }
+
+    pub fn apply_scan_request(&mut self, req: &ScanRequest) {
+        self.target_url = req.target_url.clone();
+        self.ip_ranges = req.ip_ranges.clone();
+        self.ports = req.ports.clone();
+        self.concurrency = req.concurrency;
+        self.timeout_ms = req.timeout_ms;
+        self.user_agent = req.user_agent.clone();
+        self.insecure_tls = req.insecure_tls;
+        self.record_failures = req.record_failures;
     }
 
     pub fn validate_and_normalize(&mut self) -> Result<(), String> {
@@ -117,6 +133,7 @@ impl AppConfig {
         if !self.ports.trim().is_empty() {
             parse_ports(&self.ports).map_err(|e| e.to_string())?;
         }
+        self.notifications.validate_and_normalize()?;
         Ok(())
     }
 }
