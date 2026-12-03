@@ -559,7 +559,10 @@ fn parse_telegram_response(resp: &HttpResponse) -> Result<(), String> {
     if (200..300).contains(&resp.status) {
         return Ok(());
     }
-    Err(format!("Telegram API request failed with HTTP {}", resp.status))
+    Err(format!(
+        "Telegram API request failed with HTTP {}",
+        resp.status
+    ))
 }
 
 fn sanitize_telegram_error(err: &str, token: &str) -> String {
