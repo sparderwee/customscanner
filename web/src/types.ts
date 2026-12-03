@@ -1,7 +1,7 @@
 export type ScanStatus = "running" | "completed" | "cancelled" | "interrupted";
 
 export type ExportFormat = "txt" | "csv" | "json";
-export type PasteProvider = "paste_rs" | "dpaste" | "custom";
+export type PasteProvider = "paste_rs" | "pastes_dev" | "dpaste" | "custom";
 export type PushTarget = "telegram" | "paste" | "both";
 
 export interface TelegramSettings {
@@ -53,6 +53,8 @@ export interface PushScanRequest {
   colo?: string;
   port?: number;
   q?: string;
+  paste?: PasteSettings;
+  telegram?: TelegramSettings;
 }
 
 export interface PushScanResponse {

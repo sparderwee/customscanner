@@ -20,6 +20,8 @@ use crate::scanner::{ScanProgress, ScanResult, format_results_csv, format_result
 
 pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 pub const DEFAULT_PASTE_RS_URL: &str = "https://paste.rs/";
+pub const DEFAULT_PASTES_DEV_URL: &str = "https://api.pastes.dev/post";
+pub const DEFAULT_PASTES_DEV_VIEW_BASE: &str = "https://pastes.dev";
 pub const DEFAULT_DPASTE_URL: &str = "https://dpaste.com/api/v2/";
 pub const DEFAULT_PASTE_EXPIRY_DAYS: u32 = 7;
 
@@ -28,6 +30,10 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const TELEGRAM_MAX_MESSAGE_CHARS: usize = 3900;
 const TELEGRAM_MAX_CAPTION_CHARS: usize = 980;
 const NOTIFY_USER_AGENT: &str = "CustomScanner/0.1";
+const TEST_CSV_SAMPLE: &str = "\
+endpoint,target_ip,port,latency_ms,status_code,ip,colo,http,tls,sni,visit_scheme
+104.18.6.137:443,104.18.6.137,443,38,200,203.0.113.42,SJC,http/2,TLSv1.3,plaintext,https
+";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +112,7 @@ impl Default for TelegramSettings {
 pub enum PasteProvider {
     #[default]
     PasteRs,
+    PastesDev,
     Dpaste,
     Custom,
 }
@@ -221,6 +228,7 @@ impl PasteSettings {
     pub fn target_endpoint(&self) -> Result<&str, String> {
         match self.provider {
             PasteProvider::PasteRs => Ok(DEFAULT_PASTE_RS_URL),
+            PasteProvider::PastesDev => Ok(DEFAULT_PASTES_DEV_URL),
             PasteProvider::Dpaste => Ok(DEFAULT_DPASTE_URL),
             PasteProvider::Custom => {
                 let url = self.custom_url.trim();
@@ -360,23 +368,39 @@ pub async fn upload_to_paste(
 pub async fn send_test_paste(settings: &PasteSettings) -> Result<DeliveryRecord, String> {
     let mut cfg = settings.clone();
     cfg.validate_and_normalize()?;
-    let sample = format!(
-        "CustomScanner temporary paste connectivity test\nTimestamp: {}\nFormat: {}\n",
-        unix_now_ms(),
-        cfg.format.as_str()
-    );
-    let url =
-        upload_paste_content(&cfg, "customscanner-test.txt", &sample, ExportFormat::Txt).await?;
+    let fmt = cfg.format;
+    let ts = unix_now_ms();
+    let sample = build_test_paste_sample(fmt, ts);
+    let title = format!("customscanner-test.{}", fmt.as_str());
+    let url = upload_paste_content(&cfg, &title, &sample, fmt).await?;
 
     Ok(DeliveryRecord {
         channel: "paste".into(),
         ok: true,
         url: Some(url.clone()),
         message: format!("Test paste created: {url}"),
-        format: ExportFormat::Txt,
+        format: fmt,
         hit_count: 0,
-        timestamp_unix_ms: unix_now_ms(),
+        timestamp_unix_ms: ts,
     })
+}
+
+fn build_test_paste_sample(fmt: ExportFormat, ts: u64) -> String {
+    match fmt {
+        ExportFormat::Txt => format!("104.18.6.137:443\n104.18.7.137:8443\n# test {ts}\n"),
+        ExportFormat::Csv => TEST_CSV_SAMPLE.to_string(),
+        ExportFormat::Json => {
+            let val = serde_json::json!([{
+                "endpoint": "104.18.6.137:443",
+                "target_ip": "104.18.6.137",
+                "port": 443,
+                "latency_ms": 38,
+                "status_code": 200,
+                "test_timestamp_unix_ms": ts,
+            }]);
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| "[]".to_string())
+        }
+    }
 }
 
 async fn upload_paste_content(
@@ -386,8 +410,31 @@ async fn upload_paste_content(
     format: ExportFormat,
 ) -> Result<String, String> {
     let endpoint = settings.target_endpoint()?;
+    let is_paste_rs = settings.provider == PasteProvider::PasteRs || endpoint.contains("paste.rs");
+
+    if is_paste_rs {
+        let ct = "text/plain; charset=utf-8";
+        let payload = content.as_bytes().to_vec();
+        if let Ok(url) = upload_paste_once(endpoint, ct, payload.clone(), format).await {
+            return Ok(url);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(url) = upload_paste_once(endpoint, ct, payload, format).await {
+            return Ok(url);
+        }
+        // Fallback to pastes.dev when paste.rs returns 400/503 due to capacity limits.
+        return upload_paste_once(
+            DEFAULT_PASTES_DEV_URL,
+            format.content_type(),
+            content.as_bytes().to_vec(),
+            format,
+        )
+        .await;
+    }
+
     let (content_type, body) = match settings.provider {
         PasteProvider::PasteRs => ("text/plain; charset=utf-8", content.as_bytes().to_vec()),
+        PasteProvider::PastesDev => (format.content_type(), content.as_bytes().to_vec()),
         PasteProvider::Dpaste => {
             let encoded = format!(
                 "content={}&syntax={}&title={}&expiry_days={}",
@@ -404,16 +451,25 @@ async fn upload_paste_content(
         PasteProvider::Custom => (format.content_type(), content.as_bytes().to_vec()),
     };
 
+    upload_paste_once(endpoint, content_type, body, format).await
+}
+
+async fn upload_paste_once(
+    endpoint: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    format: ExportFormat,
+) -> Result<String, String> {
     let resp = send_http_post(endpoint, content_type, body).await?;
     if !(200..300).contains(&resp.status) {
-        let preview = truncate_chars(resp.body.trim(), 180);
+        let summary = summarize_error_body(&resp.body);
         return Err(format!(
             "paste upload failed with HTTP {}: {}",
             resp.status,
-            if preview.is_empty() {
+            if summary.is_empty() {
                 "empty response"
             } else {
-                &preview
+                &summary
             }
         ));
     }
@@ -717,15 +773,23 @@ fn extract_paste_url(
         if let Some(id) = json.get("key").and_then(serde_json::Value::as_str)
             && !id.trim().is_empty()
         {
-            let base = endpoint.trim_end_matches('/');
-            return Ok(format!("{base}/{}", id.trim()));
+            let clean_id = id.trim();
+            if endpoint.contains("pastes.dev") {
+                return Ok(format!("{DEFAULT_PASTES_DEV_VIEW_BASE}/{clean_id}"));
+            }
+            let base = endpoint
+                .trim_end_matches('/')
+                .trim_end_matches("/post")
+                .trim_end_matches("/documents");
+            return Ok(format!("{base}/{clean_id}"));
         }
     }
 
-    if let Some(loc) = location
-        && !loc.trim().is_empty()
-    {
-        return Ok(loc.trim().to_string());
+    if let Some(loc) = location {
+        let loc_trimmed = loc.trim();
+        if loc_trimmed.starts_with("https://") || loc_trimmed.starts_with("http://") {
+            return Ok(loc_trimmed.to_string());
+        }
     }
 
     if let Some(line) = trimmed
@@ -734,9 +798,13 @@ fn extract_paste_url(
         .find(|l| l.starts_with("https://") || l.starts_with("http://"))
     {
         let mut out = line.to_string();
-        if endpoint.contains("paste.rs") && !out.ends_with(&format!(".{}", format.as_str())) {
-            out.push('.');
-            out.push_str(format.as_str());
+        // On paste.rs, bare /<id> serves clean text/plain for TXT and CSV, while
+        // .csv triggers forced downloads and .txt wraps content in HTML. Only append .json.
+        if endpoint.contains("paste.rs")
+            && format == ExportFormat::Json
+            && !out.ends_with(".json")
+        {
+            out.push_str(".json");
         }
         return Ok(out);
     }
@@ -746,6 +814,24 @@ fn extract_paste_url(
     }
 
     Err("paste service returned an empty response with no URL".into())
+}
+
+fn summarize_error_body(raw: &str) -> String {
+    let mut plain = String::with_capacity(raw.len().min(256));
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                plain.push(' ');
+            }
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, 160)
 }
 
 struct ParsedEndpoint {
@@ -1044,14 +1130,41 @@ mod tests {
 
     #[test]
     fn extracts_paste_urls_across_formats() {
-        let rs = extract_paste_url(
+        let rs_txt = extract_paste_url(
             DEFAULT_PASTE_RS_URL,
             None,
             "https://paste.rs/abc12\n",
             ExportFormat::Txt,
         )
         .unwrap();
-        assert_eq!(rs, "https://paste.rs/abc12.txt");
+        assert_eq!(rs_txt, "https://paste.rs/abc12");
+
+        let rs_csv = extract_paste_url(
+            DEFAULT_PASTE_RS_URL,
+            None,
+            "https://paste.rs/abc12\n",
+            ExportFormat::Csv,
+        )
+        .unwrap();
+        assert_eq!(rs_csv, "https://paste.rs/abc12");
+
+        let rs_json = extract_paste_url(
+            DEFAULT_PASTE_RS_URL,
+            None,
+            "https://paste.rs/abc12\n",
+            ExportFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(rs_json, "https://paste.rs/abc12.json");
+
+        let pastes_dev = extract_paste_url(
+            DEFAULT_PASTES_DEV_URL,
+            Some("k9cgFCeLfa"),
+            r#"{"key":"k9cgFCeLfa"}"#,
+            ExportFormat::Csv,
+        )
+        .unwrap();
+        assert_eq!(pastes_dev, "https://pastes.dev/k9cgFCeLfa");
 
         let dpaste = extract_paste_url(
             DEFAULT_DPASTE_URL,

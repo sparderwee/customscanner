@@ -843,33 +843,27 @@ export function App() {
 
       setPushingChannel(channel);
       try {
-        if (!notificationsEqual(savedNotificationsRef.current, draft)) {
-          const savedRes = await api.saveNotificationSettings({
-            telegram: {
-              ...draft.telegram,
-              bot_token: draft.telegram.bot_token.trim(),
-              chat_id: draft.telegram.chat_id.trim(),
-              message_thread_id: draft.telegram.message_thread_id.trim(),
-              api_base_url: draft.telegram.api_base_url.trim(),
-            },
-            paste: {
-              ...draft.paste,
-              custom_url: draft.paste.custom_url.trim(),
-              expiry_days: Number(draft.paste.expiry_days) || 7,
-            },
-          });
-          const normalized = mergeNotifications(savedRes.notifications);
-          setNotifications(normalized);
-          setSavedNotifications(normalized);
-          setConfig((prev) => ({ ...prev, notifications: normalized }));
-          setSavedConfig((prev) => (prev ? { ...prev, notifications: normalized } : prev));
-        }
+        const cleanTelegram: TelegramSettings = {
+          ...draft.telegram,
+          bot_token: draft.telegram.bot_token.trim(),
+          chat_id: draft.telegram.chat_id.trim(),
+          message_thread_id: draft.telegram.message_thread_id.trim(),
+          api_base_url: draft.telegram.api_base_url.trim(),
+        };
+        const cleanPaste: PasteSettings = {
+          ...draft.paste,
+          custom_url: draft.paste.custom_url.trim(),
+          expiry_days: Number(draft.paste.expiry_days) || 7,
+        };
 
         const res = await api.pushScanResults(activeScanId, {
           target: channel,
+          format: channel === "paste" ? cleanPaste.format : cleanTelegram.format,
           colo: filterColo || undefined,
           port: filterPort ? Number(filterPort) : undefined,
           q: filterQuery.trim() || undefined,
+          paste: channel === "paste" ? cleanPaste : undefined,
+          telegram: channel === "telegram" ? cleanTelegram : undefined,
         });
         if (res.deliveries?.length) {
           setDeliveries((prev) => [...prev, ...res.deliveries].slice(-20));

@@ -269,6 +269,8 @@ struct PushScanRequest {
     colo: Option<String>,
     port: Option<u16>,
     q: Option<String>,
+    paste: Option<PasteSettings>,
+    telegram: Option<TelegramSettings>,
 }
 
 async fn push_scan_results(
@@ -295,7 +297,13 @@ async fn push_scan_results(
     let include_paste = matches!(req.target, PushTarget::Paste | PushTarget::Both);
     let include_telegram = matches!(req.target, PushTarget::Telegram | PushTarget::Both);
 
-    let notify_cfg = state.manager.config().await.notifications;
+    let mut notify_cfg = state.manager.config().await.notifications;
+    if let Some(paste_override) = req.paste {
+        notify_cfg.paste = paste_override;
+    }
+    if let Some(telegram_override) = req.telegram {
+        notify_cfg.telegram = telegram_override;
+    }
     let progress = job.progress().await;
     let query = ResultsQuery {
         format: None,

@@ -51,7 +51,8 @@ const FORMAT_OPTIONS: { value: ExportFormat; label: string }[] = [
 ];
 
 const PASTE_PROVIDERS: { value: PasteProvider; name: string; desc: string }[] = [
-  { value: "paste_rs", name: "paste.rs", desc: "Instant plain-text paste, zero API key" },
+  { value: "paste_rs", name: "paste.rs", desc: "Plain-text paste (auto-fallback to pastes.dev)" },
+  { value: "pastes_dev", name: "pastes.dev", desc: "Cloudflare-backed paste for TXT, CSV & JSON" },
   { value: "dpaste", name: "dpaste.com", desc: "Temporary paste with configurable expiry" },
   { value: "custom", name: "Custom URL", desc: "HTTP POST to your own paste or webhook" },
 ];
@@ -451,7 +452,9 @@ export function SettingsPage({
                     value={
                       paste.provider === "paste_rs"
                         ? "https://paste.rs/"
-                        : paste.custom_url || "Enter custom URL above"
+                        : paste.provider === "pastes_dev"
+                          ? "https://api.pastes.dev/post"
+                          : paste.custom_url || "Enter custom URL above"
                     }
                   />
                 </div>
