@@ -800,9 +800,7 @@ fn extract_paste_url(
         let mut out = line.to_string();
         // On paste.rs, bare /<id> serves clean text/plain for TXT and CSV, while
         // .csv triggers forced downloads and .txt wraps content in HTML. Only append .json.
-        if endpoint.contains("paste.rs")
-            && format == ExportFormat::Json
-            && !out.ends_with(".json")
+        if endpoint.contains("paste.rs") && format == ExportFormat::Json && !out.ends_with(".json")
         {
             out.push_str(".json");
         }
